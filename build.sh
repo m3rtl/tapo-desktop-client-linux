@@ -177,7 +177,7 @@ IMGUI="$SRC/imgui-$IMGUI_VER"
 cd "$ROOT"
 zc++ -std=c++17 -O2 -DNDEBUG -Wall -Wno-unused-function \
     -I"$PREFIX/include" -I"$PREFIX/include/SDL2" -I"$IMGUI" -I"$IMGUI/backends" -idirafter "$HDR/usr/include" \
-    src/main.cpp src/player.cpp src/onvif.cpp src/config.cpp src/i18n.cpp src/updater.cpp \
+    src/main.cpp src/player.cpp src/onvif.cpp src/config.cpp src/i18n.cpp src/updater.cpp src/ui_kit.cpp \
     "$IMGUI/imgui.cpp" "$IMGUI/imgui_draw.cpp" "$IMGUI/imgui_tables.cpp" "$IMGUI/imgui_widgets.cpp" \
     "$IMGUI/backends/imgui_impl_sdl2.cpp" "$IMGUI/backends/imgui_impl_sdlrenderer2.cpp" \
     "$IMGUI/misc/cpp/imgui_stdlib.cpp" \
