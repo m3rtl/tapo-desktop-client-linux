@@ -3,6 +3,8 @@
 #include "i18n.h"
 #include "onvif.h"
 #include "player.h"
+#include "ui_kit.h"
+#include "updater.h"
 
 extern "C" {
 #include <libavformat/avformat.h>
@@ -20,13 +22,21 @@ extern "C" {
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
+#include <chrono>
+#include <climits>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
+#include <ctime>
 #include <mutex>
 #include <string>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
+
+using ui::px;
 
 struct App {
     Store store;
@@ -39,6 +49,7 @@ struct App {
     SDL_Texture* tex = nullptr;
     int tex_w = 0, tex_h = 0;
     bool tex_full = false;
+    Uint32 tex_fmt = 0;
     AVFrame* shown = nullptr;  // last displayed frame (for snapshots)
     SwsContext* sws = nullptr;
     AVFrame* conv = nullptr;
@@ -48,8 +59,9 @@ struct App {
     bool fullscreen = false;
     bool muted = false;
 
-    bool show_cams = false, show_settings = false, show_help = false, show_ptz = true;
-    bool edit_open = false;
+    bool show_cams = false, show_settings = false, show_help = false, show_ptz = true, show_info = false;
+    int settings_tab = 0;
+    bool edit_open = false, edit_tried = false, edit_show_pw = false;
     int edit_idx = -1;
     Camera edit;
     int confirm_remove = -1;
@@ -68,11 +80,24 @@ struct App {
     bool test_ok = false;
 
     Uint32 last_mouse = 0;
+    float ctl_alpha = 1;  // toolbar / overlay fade
     std::string toast;
-    Uint32 toast_until = 0;
+    Uint32 toast_start = 0, toast_until = 0;
+    Uint32 rec_start = 0;
     float pad_x = 0, pad_y = 0, sent_x = 0, sent_y = 0;
+
+    char** argv = nullptr;
+    std::string banner_dismissed;  // update version whose banner was closed
+    std::chrono::steady_clock::time_point t0;
+    bool first_picture = false;
+    std::string last_status;
 };
 static App A;
+static Updater g_upd;
+
+static int ms_since_start() {
+    return (int)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - A.t0).count();
+}
 
 static void wake() {
     SDL_Event e{};
@@ -80,10 +105,15 @@ static void wake() {
     SDL_PushEvent(&e);
 }
 
+static void show_toast(const std::string& m) {
+    A.toast = m;
+    A.toast_start = SDL_GetTicks();
+    A.toast_until = A.toast_start + 4500;
+}
+
 static void notify(const std::string& m) {
     logf("%s", m.c_str());
-    A.toast = m;
-    A.toast_until = SDL_GetTicks() + 4000;
+    show_toast(m);
 }
 
 static const Camera* cur_cam() { return (A.cur >= 0 && A.cur < (int)A.store.cams.size()) ? &A.store.cams[A.cur] : nullptr; }
@@ -100,8 +130,10 @@ static void open_camera(int idx) {
     A.player->set_recording(false, "", "");
     stop_ptz_motion();
     A.cur = idx;
-    A.store.set.last_camera = idx;
-    A.store.save();
+    if (A.store.set.last_camera != idx) {
+        A.store.set.last_camera = idx;
+        A.store.save();
+    }
     const Camera& c = A.store.cams[idx];
     if (A.shown) av_frame_free(&A.shown);
     if (A.tex) {
@@ -112,7 +144,8 @@ static void open_camera(int idx) {
     A.player->open(c, A.store.set, A.store.set.start_sd);
     A.player->set_muted(A.muted);
     A.ptz.open(c);
-    SDL_SetWindowTitle(A.win, (c.name + " – " APP_NAME).c_str());
+    // at startup the stream is opened before the window exists
+    if (A.win) SDL_SetWindowTitle(A.win, (c.name + " – " APP_NAME).c_str());
 }
 
 static void close_camera() {
@@ -170,6 +203,7 @@ static void toggle_record() {
     if (!c) return;
     bool on = !A.player->recording_wanted();
     A.player->set_recording(on, A.store.set.media_dir, sanitize_filename(c->name));
+    A.rec_start = SDL_GetTicks();
     notify(on ? tr("Recording to ") + A.store.set.media_dir : trs("Recording stopped"));
 }
 
@@ -207,6 +241,41 @@ static void start_test() {
     });
 }
 
+static void open_settings(int tab) {
+    if (!A.show_settings) A.set_edit = A.store.set;
+    A.settings_tab = tab;
+    A.show_settings = true;
+}
+
+// Opens a web page in the user's browser without going through a shell.
+static void open_url(const std::string& url) {
+    if (url.compare(0, 8, "https://") != 0) return;
+    pid_t pid = fork();
+    if (pid == 0) {
+        if (fork() == 0) {  // double fork: no zombie, independent of our lifetime
+            setsid();
+            execlp("xdg-open", "xdg-open", url.c_str(), (char*)nullptr);
+        }
+        _exit(0);
+    }
+    if (pid > 0) waitpid(pid, nullptr, 0);
+}
+
+// Starts the freshly installed version. Recording and configuration are finished first.
+static void restart_for_update() {
+    int cur = A.cur;
+    stop_ptz_motion();
+    A.player->set_recording(false, "", "");
+    A.player->close();
+    A.ptz.close();
+    A.store.save();
+    if (g_upd.restart(A.argv)) return;
+    std::string e = g_upd.error();
+    notify(e.empty() ? trs("Restart failed – please start the program again yourself.")
+                     : tr("Restart failed: ") + e);
+    if (cur >= 0) open_camera(cur);
+}
+
 static void begin_edit(int idx, const Discovered* d = nullptr) {
     A.edit_idx = idx;
     A.edit = idx >= 0 ? A.store.cams[idx] : Camera();
@@ -226,6 +295,7 @@ static void begin_edit(int idx, const Discovered* d = nullptr) {
         std::lock_guard<std::mutex> lk(A.test_mx);
         A.test_msg.clear();
     }
+    A.edit_tried = A.edit_show_pw = false;
     A.edit_open = true;
 }
 
@@ -235,44 +305,89 @@ static std::string trim_ws(const std::string& s) {
     return s.substr(a, s.find_last_not_of(" \t\r\n") - a + 1);
 }
 
+// Returns a translated hint if the address cannot work, nullptr if it looks fine.
+static const char* host_problem(const std::string& raw) {
+    std::string h = trim_ws(raw);
+    if (h.empty()) return tr("Enter the IP address or host name of the camera.");
+    bool numeric = true;
+    int colons = 0;
+    for (unsigned char ch : h) {
+        if (!(isalnum(ch) || ch == '.' || ch == '-' || ch == '_' || ch == ':' || ch == '[' || ch == ']'))
+            return tr("Only the address, please – no spaces, no rtsp:// and no path.");
+        if (ch == ':') colons++;
+        if (!(isdigit(ch) || ch == '.')) numeric = false;
+    }
+    if (colons == 1) return tr("Only the address, please – the port is set under \"Advanced\".");
+    if (numeric) {
+        int parts = 0, val = -1;
+        bool ok = true;
+        for (size_t i = 0; i <= h.size() && ok; i++) {
+            if (i == h.size() || h[i] == '.') {
+                ok = val >= 0 && val <= 255;
+                parts++;
+                val = -1;
+            } else {
+                val = (val < 0 ? 0 : val) * 10 + (h[i] - '0');
+                if (val > 255) ok = false;
+            }
+        }
+        if (!ok || parts != 4) return tr("That is not a valid IP address (example: 192.0.2.10).");
+    }
+    return nullptr;
+}
+
+static bool port_ok(int p) { return p >= 1 && p <= 65535; }
+
+static bool edit_valid() { return !host_problem(A.edit.host) && port_ok(A.edit.rtsp_port) && port_ok(A.edit.onvif_port); }
+
 static void save_edit() {
+    A.edit_tried = true;
+    if (!edit_valid()) return;
     Camera c = A.edit;
     c.host = trim_ws(c.host);
     c.name = trim_ws(c.name);
+    c.user = trim_ws(c.user);
     if (c.name.empty()) c.name = c.host;
-    if (c.rtsp_port <= 0 || c.rtsp_port > 65535) c.rtsp_port = 554;
-    if (c.onvif_port <= 0 || c.onvif_port > 65535) c.onvif_port = 2020;
     if (c.stream_hd.empty()) c.stream_hd = "stream1";
     if (c.stream_sd.empty()) c.stream_sd = "stream2";
+    bool ok;
     if (A.edit_idx >= 0 && A.edit_idx < (int)A.store.cams.size()) {
         A.store.cams[A.edit_idx] = c;
-        A.store.save();
+        ok = A.store.save();
         if (A.edit_idx == A.cur) open_camera(A.cur);
     } else {
         A.store.cams.push_back(c);
-        A.store.save();
+        ok = A.store.save();
         open_camera((int)A.store.cams.size() - 1);
+        A.show_cams = false;  // straight to the picture of the new camera
     }
     A.edit_open = false;
-    if (!A.store.save()) notify(tr("Could not save ") + A.store.path);
+    if (!ok) notify(tr("Could not save ") + A.store.path);
 }
 
 // ------------------------------------------------------------------- video
 
 static void upload(AVFrame* f) {
     bool full = f->format == AV_PIX_FMT_YUVJ420P || f->color_range == AVCOL_RANGE_JPEG;
-    if (!A.tex || A.tex_w != f->width || A.tex_h != f->height || A.tex_full != full) {
+    // NV12 (hardware decoders) goes to the GPU as it is, everything else as planar YUV
+    Uint32 fmt = f->format == AV_PIX_FMT_NV12 ? SDL_PIXELFORMAT_NV12 : SDL_PIXELFORMAT_IYUV;
+    if (!A.tex || A.tex_w != f->width || A.tex_h != f->height || A.tex_full != full || A.tex_fmt != fmt) {
         if (A.tex) SDL_DestroyTexture(A.tex);
         SDL_SetYUVConversionMode(full ? SDL_YUV_CONVERSION_JPEG : SDL_YUV_CONVERSION_AUTOMATIC);
-        A.tex = SDL_CreateTexture(A.ren, SDL_PIXELFORMAT_IYUV, SDL_TEXTUREACCESS_STREAMING, f->width, f->height);
+        A.tex = SDL_CreateTexture(A.ren, fmt, SDL_TEXTUREACCESS_STREAMING, f->width, f->height);
         A.tex_w = f->width;
         A.tex_h = f->height;
         A.tex_full = full;
+        A.tex_fmt = fmt;
         if (!A.tex) {
             logf("texture: %s", SDL_GetError());
             A.tex_w = A.tex_h = 0;
             return;
         }
+    }
+    if (fmt == SDL_PIXELFORMAT_NV12) {
+        SDL_UpdateNVTexture(A.tex, nullptr, f->data[0], f->linesize[0], f->data[1], f->linesize[1]);
+        return;
     }
     if (f->format == AV_PIX_FMT_YUV420P || f->format == AV_PIX_FMT_YUVJ420P) {
         SDL_UpdateYUVTexture(A.tex, nullptr, f->data[0], f->linesize[0], f->data[1], f->linesize[1], f->data[2],
@@ -309,149 +424,368 @@ static SDL_Rect video_rect() {
 
 // --------------------------------------------------------------------- UI
 
-static const ImVec4 kGreen(0.45f, 0.85f, 0.45f, 1), kRed(0.95f, 0.35f, 0.35f, 1);
+static const ImGuiWindowFlags kOverlayFlags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove |
+                                              ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                                              ImGuiWindowFlags_NoNav;
 
 static bool any_dialog() { return A.show_cams || A.show_settings || A.show_help || A.edit_open; }
 
-static void tooltip(const char* t) {
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort)) ImGui::SetTooltip("%s", t);
+static ImU32 rgba(const ImVec4& c, float a = 1.0f) { return ImGui::ColorConvertFloat4ToU32(ImVec4(c.x, c.y, c.z, c.w * a)); }
+
+static float toolbar_top() { return ImGui::GetIO().DisplaySize.y - px(14) - px(54); }
+
+static std::string fmt_duration(Uint32 ms) {
+    unsigned s = ms / 1000;
+    char b[32];
+    if (s >= 3600) snprintf(b, sizeof b, "%u:%02u:%02u", s / 3600, s / 60 % 60, s % 60);
+    else snprintf(b, sizeof b, "%02u:%02u", s / 60, s % 60);
+    return b;
 }
 
-static void ui_toolbar() {
-    ImGuiIO& io = ImGui::GetIO();
-    ImGui::SetNextWindowPos(ImVec2(0, 0));
-    ImGui::SetNextWindowSize(ImVec2(io.DisplaySize.x, 0));
-    ImGui::SetNextWindowBgAlpha(0.7f);
-    ImGui::Begin("##toolbar", nullptr,
-                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings |
-                     ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav |
-                     ImGuiWindowFlags_NoBringToFrontOnFocus);
+// The player reports problems as text only; these fragments mark a failed attempt.
+static bool status_is_error(const std::string& st) {
+    return st.find("): ") != std::string::npos || st.find(tr(" – retrying in ")) != std::string::npos ||
+           st.find(tr(" – switching to ")) != std::string::npos;
+}
 
+static void toolbar_separator() {
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    ImGui::Dummy(ImVec2(px(9), px(38)));
+    ImGui::GetWindowDrawList()->AddLine(ImVec2(p.x + px(4), p.y + px(9)), ImVec2(p.x + px(4), p.y + px(29)),
+                                        ImGui::GetColorU32(ImVec4(1, 1, 1, 0.14f)));
+    ImGui::SameLine();
+}
+
+static void ui_toolbar(float alpha) {
+    if (alpha <= 0.01f) return;
+    ImGuiIO& io = ImGui::GetIO();
     const Camera* c = cur_cam();
-    ImGui::SetNextItemWidth(230);
-    if (ImGui::BeginCombo("##cam", c ? c->name.c_str() : tr("No camera"))) {
+    const bool compact = io.DisplaySize.x < px(590);
+
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y - px(14)), ImGuiCond_Always, ImVec2(0.5f, 1));
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(10), px(8)));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, px(27));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(px(4), 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(px(40), px(40)));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ui::kOverlay);
+    ImGui::Begin("##toolbar", nullptr, kOverlayFlags | ImGuiWindowFlags_AlwaysAutoResize);
+
+    // camera switcher
+    const float fixed = px(42) * (compact ? 6 : 8) + px(50) + px(13) * 2 + px(20) + px(24);
+    const float chip_w = std::clamp(io.DisplaySize.x - fixed, px(62), px(220));
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    bool open_menu = ImGui::InvisibleButton("##cam", ImVec2(chip_w, px(38)));
+    {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        bool hov = ImGui::IsItemHovered();
+        dl->AddRectFilled(p, ImVec2(p.x + chip_w, p.y + px(38)), ImGui::GetColorU32(ImVec4(1, 1, 1, hov ? 0.14f : 0.08f)), px(19));
+        ui::draw_icon(dl, ui::Icon::Videocam, ImVec2(p.x + px(21), p.y + px(19)), px(18), ImGui::GetColorU32(ui::kAccentHover));
+        ui::draw_icon(dl, ui::Icon::ChevronDown, ImVec2(p.x + chip_w - px(17), p.y + px(19)), px(16), ImGui::GetColorU32(ui::kMuted));
+        if (chip_w > px(110)) {
+            const char* name = c ? c->name.c_str() : tr("No camera");
+            float y = p.y + (px(38) - ImGui::GetFontSize()) * 0.5f;
+            ImGui::RenderTextEllipsis(dl, ImVec2(p.x + px(38), y), ImVec2(p.x + chip_w - px(28), y + ImGui::GetFontSize()),
+                                      p.x + chip_w - px(28), p.x + chip_w - px(28), name, nullptr, nullptr);
+        }
+    }
+    ui::tooltip(tr("Switch camera (PgUp/PgDn)"));
+    if (open_menu) ImGui::OpenPopup("##cammenu");
+    ImGui::PopStyleVar(4);  // the menu uses the normal style
+    ImGui::SetNextWindowPos(ImVec2(p.x - px(10), p.y - px(16)), ImGuiCond_Always, ImVec2(0, 1));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(px(230), 0), ImVec2(px(420), io.DisplaySize.y * 0.7f));
+    if (ImGui::BeginPopup("##cammenu")) {
         for (int i = 0; i < (int)A.store.cams.size(); i++) {
             ImGui::PushID(i);
             if (ImGui::Selectable(A.store.cams[i].name.c_str(), i == A.cur) && i != A.cur) open_camera(i);
             ImGui::PopID();
         }
-        ImGui::Separator();
+        if (!A.store.cams.empty()) ImGui::Separator();
         if (ImGui::Selectable(tr("Manage cameras..."))) A.show_cams = true;
-        ImGui::EndCombo();
+        ImGui::EndPopup();
     }
-    tooltip(tr("Camera (PgUp/PgDn)"));
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(px(4), 0));
 
     ImGui::SameLine();
+    toolbar_separator();
     ImGui::BeginDisabled(!c);
-    if (ImGui::Button(A.player->quality_sd() ? " SD " : " HD ")) A.player->set_quality(!A.player->quality_sd());
-    tooltip(tr("Stream quality: HD = stream1, SD = stream2 (H)"));
+    {
+        ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1, 1, 1, 0.08f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1, 1, 1, 0.14f));
+        ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(1, 1, 1, 0.20f));
+        ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, px(10));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 0));
+        ImGui::PushFont(ui::font_bold);
+        if (ImGui::Button(A.player->quality_sd() ? "SD###q" : "HD###q", ImVec2(px(46), px(38))))
+            A.player->set_quality(!A.player->quality_sd());
+        ImGui::PopFont();
+        ImGui::PopStyleVar(2);
+        ImGui::PopStyleColor(3);
+        ui::tooltip(tr("Picture quality: HD = sharp, SD = saves bandwidth (H)"));
+    }
     ImGui::SameLine();
-    if (ImGui::Button(A.muted ? tr("Sound off") : tr("Sound on"))) toggle_mute();
-    tooltip(tr("Mute / unmute (M)"));
+    if (ui::icon_button("##mute", A.muted ? ui::Icon::SpeakerOff : ui::Icon::Speaker,
+                        A.muted ? tr("Sound is off – click to turn on (M)") : tr("Sound is on – click to mute (M)"), false,
+                        A.muted ? &ui::kMuted : nullptr))
+        toggle_mute();
     ImGui::SameLine();
-    if (ImGui::Button(tr("Snapshot"))) snapshot();
-    tooltip(tr("Save a JPEG of the current picture (P)"));
+    if (ui::icon_button("##snap", ui::Icon::Photo, tr("Save a photo of the current picture (P)"))) snapshot();
     ImGui::SameLine();
-    bool rec = A.player->recording_wanted();
-    if (rec) ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.75f, 0.15f, 0.15f, 1));
-    if (ImGui::Button(rec ? tr("Stop recording") : tr("Record"))) toggle_record();
-    if (rec) ImGui::PopStyleColor();
-    tooltip(tr("Record to a local MKV file without re-encoding (V)"));
+    bool rec = c && A.player->recording_wanted();
+    if (ui::icon_button("##rec", rec ? ui::Icon::Stop : ui::Icon::Record,
+                        rec ? tr("Stop recording (V)") : tr("Record video to a local MKV file (V)"), false, &ui::kErr))
+        toggle_record();
     ImGui::SameLine();
-    ImGui::Checkbox(tr("Pan/Tilt"), &A.show_ptz);
-    tooltip(tr("Show the pan/tilt pad – or use the arrow keys / WASD (Shift = fast)"));
+    if (ui::icon_button("##ptz", ui::Icon::Move, tr("Show pan/tilt control – or use the arrow keys / WASD (Shift = fast)"),
+                        A.show_ptz))
+        A.show_ptz = !A.show_ptz;
+    if (!compact) {
+        ImGui::SameLine();
+        if (ui::icon_button("##info", ui::Icon::Info, tr("Stream details (I)"), A.show_info)) A.show_info = !A.show_info;
+    }
     ImGui::EndDisabled();
 
     ImGui::SameLine();
-    if (ImGui::Button(tr("Cameras"))) A.show_cams = true;
+    toolbar_separator();
+    if (ui::icon_button("##settings", ui::Icon::Gear, tr("Settings (F2)"))) open_settings(0);
     ImGui::SameLine();
-    if (ImGui::Button(tr("Settings"))) {
-        A.set_edit = A.store.set;
-        A.show_settings = true;
-    }
-    ImGui::SameLine();
-    if (ImGui::Button(A.fullscreen ? tr("Window") : tr("Fullscreen"))) toggle_fullscreen();
-    tooltip(tr("F / F11 / double-click"));
-    ImGui::SameLine();
-    if (ImGui::Button(" ? ")) A.show_help = true;
-
-    if (c) {
-        std::string st = A.player->status();
+    if (ui::icon_button("##fs", A.fullscreen ? ui::Icon::Windowed : ui::Icon::Fullscreen,
+                        A.fullscreen ? tr("Leave fullscreen (F / F11 / double-click)") : tr("Fullscreen (F / F11 / double-click)")))
+        toggle_fullscreen();
+    if (!compact) {
         ImGui::SameLine();
-        ImGui::TextDisabled("%s", st.c_str());
+        if (ui::icon_button("##help", ui::Icon::Help, tr("Keyboard shortcuts (F1)"))) A.show_help = true;
     }
     ImGui::End();
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(3);
+}
+
+// Live badge, recording time and stream details in the top left corner, drawn straight onto the video.
+static void ui_status_chips(float alpha) {
+    const Camera* c = cur_cam();
+    if (!c) return;
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    ImFont* fb = ui::font_bold;
+    ImFont* fr = ui::font_body;
+    const float fs = fb->FontSize, h = px(32), pad = px(12);
+    float x = px(14), y = px(14);
+    auto text_w = [&](ImFont* f, const char* s) { return f->CalcTextSizeA(fs, FLT_MAX, 0, s).x; };
+    const bool live = A.player->live();
+
+    if (live && alpha > 0.01f) {
+        const char* q = A.player->quality_sd() ? "SD" : "HD";
+        float max_name = std::max(0.0f, ImGui::GetIO().DisplaySize.x - px(260));
+        float wn = std::min(text_w(fr, c->name.c_str()), max_name);
+        float w = pad + px(16) + text_w(fb, "LIVE") + px(10) + text_w(fb, q) + px(14) + (wn > 0 ? px(10) + wn : 0) + pad;
+        dl->AddRectFilled(ImVec2(x, y), ImVec2(x + w, y + h), rgba(ui::kOverlay, alpha), h * 0.5f);
+        float cx = x + pad, ty = y + (h - fs) * 0.5f;
+        dl->AddCircleFilled(ImVec2(cx + px(4), y + h * 0.5f), px(4.5f), rgba(ui::kOk, alpha), 16);
+        cx += px(16);
+        dl->AddText(fb, fs, ImVec2(cx, ty), rgba(ui::kText, alpha), "LIVE");
+        cx += text_w(fb, "LIVE") + px(10);
+        float bw = text_w(fb, q) + px(14);
+        dl->AddRectFilled(ImVec2(cx, y + px(6)), ImVec2(cx + bw, y + h - px(6)), rgba(ui::kAccent, alpha * 0.9f), px(6));
+        dl->AddText(fb, fs * 0.82f, ImVec2(cx + (bw - text_w(fb, q) * 0.82f) * 0.5f, y + (h - fs * 0.82f) * 0.5f), rgba(ui::kOnAccent, alpha), q);
+        cx += bw + px(10);
+        if (wn > 0) {
+            dl->PushClipRect(ImVec2(cx, y), ImVec2(cx + wn, y + h), true);
+            dl->AddText(fr, fs, ImVec2(cx, ty), rgba(ui::kText, alpha), c->name.c_str());
+            dl->PopClipRect();
+        }
+        x += w + px(8);
+    }
+
+    // the recording indicator stays visible even when the controls are hidden
+    if (A.player->recording_wanted()) {
+        Uint32 el = SDL_GetTicks() - A.rec_start;
+        std::string t = "REC " + fmt_duration(el);
+        float w = pad + px(16) + text_w(fb, "REC 00:00") + (el >= 3600000 ? text_w(fb, "0:") : 0) + pad;
+        dl->AddRectFilled(ImVec2(x, y), ImVec2(x + w, y + h), rgba(ui::kOverlay), h * 0.5f);
+        if ((el / 500) % 2 == 0) dl->AddCircleFilled(ImVec2(x + pad + px(4), y + h * 0.5f), px(5), IM_COL32(240, 60, 60, 255), 16);
+        dl->AddText(fb, fs, ImVec2(x + pad + px(16), y + (h - fs) * 0.5f), rgba(ui::kText), t.c_str());
+        ui::redraw_in(500 - el % 500 + 1);
+    }
+
+    if (A.show_info) {
+        StreamStats s = A.player->stats();
+        char v[5][64];
+        if (live && s.width > 0) snprintf(v[0], sizeof v[0], "%d × %d", s.width, s.height);
+        else snprintf(v[0], sizeof v[0], "–");
+        if (live && s.fps > 0) snprintf(v[1], sizeof v[1], "%.1f fps", s.fps);
+        else snprintf(v[1], sizeof v[1], "–");
+        if (live && s.kbps >= 1000) snprintf(v[2], sizeof v[2], "%.1f Mbit/s", s.kbps / 1000);
+        else if (live && s.kbps > 0) snprintf(v[2], sizeof v[2], "%.0f kbit/s", s.kbps);
+        else snprintf(v[2], sizeof v[2], "–");
+        snprintf(v[3], sizeof v[3], "%s", live && !s.codec.empty() ? s.codec.c_str() : "–");
+        if (live && s.connect_ms > 0) snprintf(v[4], sizeof v[4], "%.1f s", s.connect_ms / 1000.0);
+        else snprintf(v[4], sizeof v[4], "–");
+        const char* labels[5] = {tr("Resolution"), tr("Frame rate"), tr("Bit rate"), tr("Codec"), tr("Connected in")};
+        float wl = 0, wv = 0;
+        for (int i = 0; i < 5; i++) {
+            wl = std::max(wl, text_w(fr, labels[i]));
+            wv = std::max(wv, text_w(fb, v[i]));
+        }
+        const float line = fs + px(6), bx = px(14), by = px(14) + h + px(8);
+        const float bw = pad * 2 + wl + px(22) + std::max(wv, px(70)), bh = pad * 2 + line * 5 - px(6);
+        dl->AddRectFilled(ImVec2(bx, by), ImVec2(bx + bw, by + bh), rgba(ui::kOverlay), px(12));
+        for (int i = 0; i < 5; i++) {
+            float ly = by + pad + line * i;
+            dl->AddText(fr, fs, ImVec2(bx + pad, ly), rgba(ui::kMuted), labels[i]);
+            dl->AddText(fb, fs, ImVec2(bx + pad + wl + px(22), ly), rgba(ui::kText), v[i]);
+        }
+        ui::redraw_in(1000);
+    }
 }
 
 static void ui_center_status() {
-    std::string msg;
-    if (A.store.cams.empty()) msg = tr("No camera configured yet.\nClick \"Cameras\" to scan your network.");
-    else if (cur_cam() && !A.player->live()) msg = A.player->status();
-    if (msg.empty()) return;
+    const Camera* c = cur_cam();
+    if (!c || A.player->live() || any_dialog()) return;
     ImGuiIO& io = ImGui::GetIO();
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always,
-                            ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowBgAlpha(0.6f);
-    ImGui::Begin("##status", nullptr,
-                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
-                     ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs);
-    ImGui::TextUnformatted(msg.c_str());
+    std::string st = A.player->status();
+    const bool err = status_is_error(st);
+    const float w = std::min(px(440), io.DisplaySize.x - px(24));
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.46f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(w, 0), ImVec2(w, FLT_MAX));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(26), px(24)));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, px(18));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ui::kOverlay);
+    ImGui::Begin("##status", nullptr, kOverlayFlags | ImGuiWindowFlags_AlwaysAutoResize);
+    const float avail = ImGui::GetContentRegionAvail().x;
+    if (err) {
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - px(40)) * 0.5f);
+        ui::icon(ui::Icon::Warning, ui::kWarn, px(40));
+    } else {
+        ImGui::SetCursorPosX(ImGui::GetCursorPosX() + (avail - px(40)) * 0.5f);
+        ui::spinner(px(20), ui::kAccent);
+    }
+    ImGui::Dummy(ImVec2(0, px(2)));
+    ImGui::PushFont(ui::font_title);
+    ui::text_centered(err ? tr("No picture") : tr("Connecting…"));
+    ImGui::PopFont();
+    ui::text_centered(st.c_str(), &ui::kMuted);
+    if (err) {
+        ImGui::Dummy(ImVec2(0, px(6)));
+        const float bw = std::floor((avail - ImGui::GetStyle().ItemSpacing.x) * 0.5f);
+        if (ui::primary_button(tr("Try again"), ImVec2(bw, 0))) A.player->reconnect();
+        ImGui::SameLine();
+        if (ImGui::Button(tr("Edit camera"), ImVec2(bw, 0))) begin_edit(A.cur);
+    }
     ImGui::End();
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(2);
 }
 
-static void ui_ptz() {
-    A.pad_x = A.pad_y = 0;
-    if (!A.show_ptz || !cur_cam()) return;
+// First start: nothing configured yet.
+static void ui_welcome() {
+    if (!A.store.cams.empty() || any_dialog()) return;
     ImGuiIO& io = ImGui::GetIO();
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - 12, io.DisplaySize.y - 12), ImGuiCond_Always, ImVec2(1, 1));
-    ImGui::SetNextWindowBgAlpha(0.55f);
-    ImGui::Begin("##ptz", nullptr,
-                 ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings |
-                     ImGuiWindowFlags_NoFocusOnAppearing | ImGuiWindowFlags_NoNav);
+    const float w = std::min(px(480), io.DisplaySize.x - px(24));
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, (io.DisplaySize.y - px(60)) * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::SetNextWindowSizeConstraints(ImVec2(w, 0), ImVec2(w, std::max(px(200), io.DisplaySize.y - px(90))));
+    const bool compact = io.DisplaySize.y < px(560);  // small window: only the essentials
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, compact ? ImVec2(px(20), px(14)) : ImVec2(px(30), px(28)));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, px(18));
+    ImGui::Begin("##welcome", nullptr, (kOverlayFlags & ~ImGuiWindowFlags_NoScrollbar) | ImGuiWindowFlags_AlwaysAutoResize);
+    const float avail = ImGui::GetContentRegionAvail().x, bh = compact ? 0.0f : px(42);
+    if (!compact) {
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        const float d = px(68);
+        ImGui::Dummy(ImVec2(avail, d));
+        ImVec2 ctr(p.x + avail * 0.5f, p.y + d * 0.5f);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddCircleFilled(ctr, d * 0.5f, rgba(ui::kAccent, 0.16f), 48);
+        ui::draw_icon(dl, ui::Icon::Videocam, ctr, px(36), rgba(ui::kAccentHover));
+        ImGui::Dummy(ImVec2(0, px(4)));
+    }
+    ImGui::PushFont(ui::font_title);
+    ui::text_centered(tr("Welcome to Tapo Desktop"));
+    ImGui::PopFont();
+    ui::text_centered(tr("Watch your Tapo cameras live on this computer. Let's set up your first camera."), &ui::kMuted);
+    if (!compact) ImGui::Dummy(ImVec2(0, px(8)));
+    if (ui::primary_button(tr("Find cameras"), ImVec2(avail, bh))) {
+        A.show_cams = true;
+        start_scan();
+    }
+    if (ImGui::Button(tr("Add camera manually"), ImVec2(avail, bh))) begin_edit(-1);
+    if (!compact) {
+        ImGui::Dummy(ImVec2(0, px(4)));
+        ui::text_centered(tr("You need the Camera Account that you set up in the Tapo app."), &ui::kMuted);
+    }
+    ImGui::End();
+    ImGui::PopStyleVar(2);
+}
+
+static void ui_ptz(float alpha) {
+    A.pad_x = A.pad_y = 0;
+    if (!A.show_ptz || !cur_cam() || alpha <= 0.01f) return;
+    ImGuiIO& io = ImGui::GetIO();
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - px(14), toolbar_top() - px(10)), ImGuiCond_Always, ImVec2(1, 1));
+    ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(12), px(12)));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, px(20));
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(px(6), px(6)));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ui::kOverlay);
+    ImGui::Begin("##ptz", nullptr, kOverlayFlags | ImGuiWindowFlags_AlwaysAutoResize);
     if (!A.ptz.available()) {
         std::string m = A.ptz.message();
         ImGui::TextDisabled("%s", m.empty() ? tr("Pan/tilt not available") : m.c_str());
-        ImGui::End();
-        return;
-    }
-    const float b = 46;
-    auto hold = [&](const char* id, ImGuiDir dir, float x, float y) {
-        ImGui::ArrowButtonEx(id, dir, ImVec2(b, b));
-        if (ImGui::IsItemActive()) {
-            A.pad_x = x;
-            A.pad_y = y;
+        ui::redraw_in(300);  // the ONVIF thread has no way to wake us
+    } else {
+        // round joystick: drag (or press) in a direction, release to stop
+        const float R = px(60), knob = px(21), reach = R - knob - px(3);
+        ImVec2 p = ImGui::GetCursorScreenPos();
+        ImGui::InvisibleButton("##joy", ImVec2(R * 2, R * 2));
+        const bool act = ImGui::IsItemActive(), hov = ImGui::IsItemHovered();
+        ImVec2 ctr(p.x + R, p.y + R), d(0, 0);
+        if (act) {
+            d = ImVec2(io.MousePos.x - ctr.x, io.MousePos.y - ctr.y);
+            float len = std::sqrt(d.x * d.x + d.y * d.y);
+            if (len > reach) d = ImVec2(d.x * reach / len, d.y * reach / len);
+            // three speed steps per axis keep the number of ONVIF commands small
+            auto step = [&](float v) { return std::fabs(v) < 0.3f ? 0.0f : (std::fabs(v) < 0.75f ? 0.5f : 1.0f) * (v < 0 ? -1 : 1); };
+            A.pad_x = step(d.x / reach);
+            A.pad_y = step(-d.y / reach);
         }
-    };
-    ImGui::Dummy(ImVec2(b, b));
-    ImGui::SameLine();
-    hold("##up", ImGuiDir_Up, 0, 1);
-    hold("##left", ImGuiDir_Left, -1, 0);
-    ImGui::SameLine();
-    if (ImGui::Button(tr("Stop"), ImVec2(b, b))) stop_ptz_motion();
-    ImGui::SameLine();
-    hold("##right", ImGuiDir_Right, 1, 0);
-    ImGui::Dummy(ImVec2(b, b));
-    ImGui::SameLine();
-    hold("##down", ImGuiDir_Down, 0, -1);
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        dl->AddCircleFilled(ctr, R, ImGui::GetColorU32(ImVec4(1, 1, 1, 0.06f)), 64);
+        dl->AddCircle(ctr, R, ImGui::GetColorU32(ImVec4(1, 1, 1, 0.14f)), 64, px(1));
+        const ImU32 arrow = ImGui::GetColorU32(ImVec4(1, 1, 1, 0.55f));
+        const float a = R - px(11), s = px(5);
+        dl->AddTriangleFilled(ImVec2(ctr.x, ctr.y - a - s), ImVec2(ctr.x - s, ctr.y - a + s * 0.4f), ImVec2(ctr.x + s, ctr.y - a + s * 0.4f), arrow);
+        dl->AddTriangleFilled(ImVec2(ctr.x, ctr.y + a + s), ImVec2(ctr.x + s, ctr.y + a - s * 0.4f), ImVec2(ctr.x - s, ctr.y + a - s * 0.4f), arrow);
+        dl->AddTriangleFilled(ImVec2(ctr.x - a - s, ctr.y), ImVec2(ctr.x - a + s * 0.4f, ctr.y + s), ImVec2(ctr.x - a + s * 0.4f, ctr.y - s), arrow);
+        dl->AddTriangleFilled(ImVec2(ctr.x + a + s, ctr.y), ImVec2(ctr.x + a - s * 0.4f, ctr.y - s), ImVec2(ctr.x + a - s * 0.4f, ctr.y + s), arrow);
+        dl->AddCircleFilled(ImVec2(ctr.x + d.x, ctr.y + d.y), knob,
+                            ImGui::GetColorU32(act ? ui::kAccent : (hov ? ImVec4(0.36f, 0.40f, 0.46f, 1) : ImVec4(0.29f, 0.32f, 0.38f, 1))), 32);
+        ui::tooltip(tr("Drag to pan and tilt"));
 
-    auto presets = A.ptz.presets();
-    if (!presets.empty()) {
-        ImGui::Separator();
-        for (int i = 0; i < (int)presets.size(); i++) {
-            if (i % 4) ImGui::SameLine();
-            ImGui::PushID(i);
-            if (ImGui::Button(std::to_string(i + 1).c_str(), ImVec2(b * 0.7f, 0))) A.ptz.goto_preset(i);
-            ImGui::PopID();
-            tooltip(presets[i].c_str());
+        auto presets = A.ptz.presets();
+        if (!presets.empty()) {
+            const int per_row = 4;
+            const float bs = std::floor((R * 2 - px(6) * (per_row - 1)) / per_row);
+            ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, bs * 0.5f);
+            ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, 0));
+            for (int i = 0; i < (int)presets.size(); i++) {
+                if (i % per_row) ImGui::SameLine();
+                ImGui::PushID(i);
+                if (ImGui::Button(std::to_string(i + 1).c_str(), ImVec2(bs, bs))) A.ptz.goto_preset(i);
+                ImGui::PopID();
+                ui::tooltip(presets[i].c_str());
+            }
+            ImGui::PopStyleVar(2);
         }
     }
     ImGui::End();
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(4);
 }
 
 static void ptz_update() {
     float x = A.pad_x, y = A.pad_y;
     bool fast = false;
-    if (cur_cam() && !ImGui::GetIO().WantTextInput && (SDL_GetWindowFlags(A.win) & SDL_WINDOW_INPUT_FOCUS)) {
+    if (cur_cam() && !any_dialog() && !ImGui::GetIO().WantTextInput && (SDL_GetWindowFlags(A.win) & SDL_WINDOW_INPUT_FOCUS)) {
         const Uint8* k = SDL_GetKeyboardState(nullptr);
         if (k[SDL_SCANCODE_LEFT] || k[SDL_SCANCODE_A]) x -= 1;
         if (k[SDL_SCANCODE_RIGHT] || k[SDL_SCANCODE_D]) x += 1;
@@ -475,62 +809,157 @@ static void ptz_update() {
     }
 }
 
-static void ui_cameras() {
-    if (!A.show_cams) return;
+// ---------------------------------------------------------------- dialogs
+
+// Dialogs are centered, cannot be moved behind the video and never grow beyond the window.
+// h = 0: height follows the content.
+static bool begin_dialog(const char* title_en, const char* id, bool* open, float w, float h) {
     ImGuiIO& io = ImGui::GetIO();
-    ImGui::SetNextWindowSize(ImVec2(640, 480), ImGuiCond_FirstUseEver);
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_FirstUseEver,
-                            ImVec2(0.5f, 0.5f));
-    if (!ImGui::Begin((trs("Cameras") + "###cams").c_str(), &A.show_cams, ImGuiWindowFlags_NoCollapse)) {
-        ImGui::End();
-        return;
+    const ImVec2 max(io.DisplaySize.x - px(16), io.DisplaySize.y - px(16));
+    w = std::min(px(w), max.x);
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGuiWindowFlags fl = ImGuiWindowFlags_NoCollapse | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoMove |
+                          ImGuiWindowFlags_NoResize;
+    if (h > 0) {
+        ImGui::SetNextWindowSize(ImVec2(w, std::min(px(h), max.y)), ImGuiCond_Always);
+    } else {
+        ImGui::SetNextWindowSizeConstraints(ImVec2(w, 0), ImVec2(w, max.y));
+        fl |= ImGuiWindowFlags_AlwaysAutoResize;
     }
-    ImGui::SeparatorText(tr("Saved cameras"));
-    if (A.store.cams.empty()) ImGui::TextDisabled("%s", tr("None yet – scan your network or add a camera manually."));
-    else if (ImGui::BeginTable("cams", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH)) {
-        ImGui::TableSetupColumn(tr("Name"), ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn(tr("Address"), ImGuiTableColumnFlags_WidthFixed, 150);
-        ImGui::TableSetupColumn("##actions", ImGuiTableColumnFlags_WidthFixed, 210);
-        for (int i = 0; i < (int)A.store.cams.size(); i++) {
-            const Camera& c = A.store.cams[i];
-            ImGui::PushID(i);
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn();
-            if (i == A.cur) ImGui::TextColored(kGreen, "%s", c.name.c_str());
-            else ImGui::TextUnformatted(c.name.c_str());
-            ImGui::TableNextColumn();
-            ImGui::TextUnformatted(c.host.c_str());
-            ImGui::TableNextColumn();
-            bool removed = false;
-            if (ImGui::SmallButton(tr("Show"))) open_camera(i);
+    std::string title = trs(title_en) + "###" + id;
+    ImGui::PushFont(ui::font_bold);
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(px(12), px(11)));  // taller title bar
+    bool vis = ImGui::Begin(title.c_str(), open, fl);
+    ImGui::PopStyleVar();
+    ImGui::PopFont();
+    if (ImGui::IsWindowAppearing()) ImGui::SetWindowFocus();
+    if (!vis) ImGui::End();
+    return vis;
+}
+
+// Enter triggers the default action unless a drop-down is open.
+static bool enter_pressed() {
+    if (ImGui::IsWindowAppearing() || ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) return false;
+    if (!ImGui::IsWindowFocused(ImGuiFocusedFlags_RootAndChildWindows)) return false;
+    return ImGui::IsKeyPressed(ImGuiKey_Enter, false) || ImGui::IsKeyPressed(ImGuiKey_KeypadEnter, false);
+}
+
+static float footer_height() { return ImGui::GetFrameHeight() + ImGui::GetStyle().ItemSpacing.y * 2 + px(1); }
+
+// Right-aligned button row at the bottom of a dialog; call before the first of n buttons.
+static float footer_begin(int n) {
+    const float bw = std::min(px(132), (ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x * (n - 1)) / n);
+    ImGui::Separator();
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - bw * n - ImGui::GetStyle().ItemSpacing.x * (n - 1));
+    return bw;
+}
+
+static void status_line(ui::Icon ic, const ImVec4& col, const char* text) {
+    ui::icon(ic, col);
+    ImGui::SameLine();
+    ImGui::PushStyleColor(ImGuiCol_Text, col);
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextUnformatted(text);
+    ImGui::PopTextWrapPos();
+    ImGui::PopStyleColor();
+}
+
+static void hint_box(const char* text) {
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ImVec4(ui::kAccent.x, ui::kAccent.y, ui::kAccent.z, 0.09f));
+    ImGui::PushStyleColor(ImGuiCol_Border, ImVec4(ui::kAccent.x, ui::kAccent.y, ui::kAccent.z, 0.30f));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(12), px(10)));
+    ImGui::BeginChild(text, ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
+    ui::icon(ui::Icon::Info, ui::kAccentHover);
+    ImGui::SameLine();
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextUnformatted(text);
+    ImGui::PopTextWrapPos();
+    ImGui::EndChild();
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor(2);
+}
+
+static float button_width(const char* label) { return ImGui::CalcTextSize(label, nullptr, true).x + ImGui::GetStyle().FramePadding.x * 2; }
+
+static bool card_begin(const char* id, float height) {
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::kCard);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    bool r = ImGui::BeginChild(id, ImVec2(0, height), ImGuiChildFlags_Borders, ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+    return r;
+}
+
+// Two text lines on the left of a card, clipped so they never run into the buttons.
+static void card_text(ui::Icon ic, const ImVec4& icon_col, const char* line1, const char* line2, float right_reserved, float card_h) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 p = ImGui::GetWindowPos();
+    const float w = ImGui::GetWindowWidth(), fs = ImGui::GetFontSize();
+    ui::draw_icon(dl, ic, ImVec2(p.x + px(26), p.y + card_h * 0.5f), px(22), rgba(icon_col));
+    const float x0 = p.x + px(50), x1 = p.x + w - right_reserved - px(10);
+    if (x1 <= x0) return;
+    const float gap = px(3), y0 = p.y + (card_h - (line2 ? fs * 2 + gap : fs)) * 0.5f;
+    ImGui::PushFont(ui::font_bold);
+    ImGui::RenderTextEllipsis(dl, ImVec2(x0, y0), ImVec2(x1, y0 + fs), x1, x1, line1, nullptr, nullptr);
+    ImGui::PopFont();
+    if (line2) {
+        ImGui::PushStyleColor(ImGuiCol_Text, ui::kMuted);
+        ImGui::RenderTextEllipsis(dl, ImVec2(x0, y0 + fs + gap), ImVec2(x1, y0 + fs * 2 + gap), x1, x1, line2, nullptr, nullptr);
+        ImGui::PopStyleColor();
+    }
+}
+
+static void ui_cameras() {
+    if (!A.show_cams || A.edit_open) return;  // the camera form temporarily replaces the list
+    if (!begin_dialog("Cameras", "cams", &A.show_cams, 680, 600)) return;
+    const float card_h = px(62), sp = ImGui::GetStyle().ItemSpacing.x;
+    ImGui::BeginChild("##body", ImVec2(0, -footer_height()));
+
+    ui::heading(tr("Your cameras"));
+    if (A.store.cams.empty()) ui::text_muted(tr("None yet – search your network or add a camera manually."));
+    for (int i = 0; i < (int)A.store.cams.size(); i++) {
+        const Camera& c = A.store.cams[i];
+        ImGui::PushID(i);
+        bool removed = false;
+        card_begin("##card", card_h);
+        const float by = (card_h - ImGui::GetFrameHeight()) * 0.5f, w = ImGui::GetWindowWidth();
+        if (A.confirm_remove == i) {
+            const char *l1 = tr("Remove"), *l2 = tr("Keep");
+            const float bw = button_width(l1) + button_width(l2) + sp + px(12);
+            card_text(ui::Icon::Warning, ui::kWarn, tr("Really remove this camera?"), c.name.c_str(), bw, card_h);
+            ImGui::SetCursorPos(ImVec2(w - bw, by));
+            if (ui::danger_button(l1)) removed = true;
             ImGui::SameLine();
-            if (ImGui::SmallButton(tr("Edit"))) begin_edit(i);
-            ImGui::SameLine();
-            if (A.confirm_remove == i) {
-                ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(0.7f, 0.15f, 0.15f, 1));
-                if (ImGui::SmallButton(tr("Really remove?"))) {
-                    remove_camera(i);
-                    removed = true;
-                }
-                ImGui::PopStyleColor();
-            } else if (ImGui::SmallButton(tr("Remove"))) {
-                A.confirm_remove = i;
+            if (ImGui::Button(l2)) A.confirm_remove = -1;
+        } else {
+            const char *l1 = tr("Open"), *l2 = tr("Edit"), *l3 = tr("Remove");
+            const float bw = button_width(l1) + button_width(l2) + button_width(l3) + sp * 2 + px(12);
+            std::string sub = c.host + (i == A.cur ? std::string("  ·  ") + tr("on screen") : "");
+            card_text(ui::Icon::Videocam, i == A.cur ? ui::kAccentHover : ui::kMuted, c.name.c_str(), sub.c_str(), bw, card_h);
+            ImGui::SetCursorPos(ImVec2(w - bw, by));
+            if (ui::primary_button(l1)) {
+                open_camera(i);
+                A.show_cams = false;
             }
-            ImGui::PopID();
-            if (removed) break;
+            ImGui::SameLine();
+            if (ImGui::Button(l2)) begin_edit(i);
+            ImGui::SameLine();
+            if (ImGui::Button(l3)) A.confirm_remove = i;
         }
-        ImGui::EndTable();
+        ImGui::EndChild();
+        ImGui::PopID();
+        if (removed) {
+            remove_camera(i);
+            break;
+        }
     }
     if (ImGui::Button(tr("Add camera manually"))) begin_edit(-1);
 
-    ImGui::SeparatorText(tr("Find cameras in your network"));
+    ImGui::Dummy(ImVec2(0, px(6)));
+    ui::heading(tr("Find cameras in your network"));
     ImGui::BeginDisabled(A.scanning);
-    if (ImGui::Button(A.scanning ? tr("Scanning...") : tr("Scan network"))) start_scan();
+    if (ImGui::Button(A.scanning ? tr("Searching...") : tr("Search network"))) start_scan();
     ImGui::EndDisabled();
-    if (A.scanning) {
-        ImGui::SameLine();
-        ImGui::TextDisabled("%s", tr("ONVIF discovery + port scan, takes a few seconds"));
-    }
     std::vector<Discovered> res;
     bool scanned;
     {
@@ -538,94 +967,239 @@ static void ui_cameras() {
         res = A.scan_res;
         scanned = A.scanned;
     }
-    if (scanned && !A.scanning && res.empty())
-        ImGui::TextWrapped("%s", tr("No cameras found. Make sure the camera is in the same network as this computer and that "
-                           "a Camera Account is set up in the Tapo app."));
-    if (!res.empty() && ImGui::BeginTable("found", 3, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH)) {
-        ImGui::TableSetupColumn(tr("Address"), ImGuiTableColumnFlags_WidthFixed, 150);
-        ImGui::TableSetupColumn(tr("Model"), ImGuiTableColumnFlags_WidthStretch);
-        ImGui::TableSetupColumn("##add", ImGuiTableColumnFlags_WidthFixed, 80);
+    if (A.scanning) {
+        ImGui::SameLine();
+        ImGui::AlignTextToFramePadding();
+        ui::text_muted(tr("Looking for cameras, this takes a few seconds..."));
+        ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(0, px(1)));
+        ImGui::ProgressBar(-1.0f * (float)ImGui::GetTime(), ImVec2(-FLT_MIN, px(5)), "");
+        ImGui::PopStyleVar();
+        ui::redraw_in(0);
+    } else if (scanned && res.empty()) {
+        status_line(ui::Icon::Warning, ui::kWarn,
+                    tr("No cameras found. Make sure the camera is in the same network as this computer and that "
+                       "a Camera Account is set up in the Tapo app."));
+    }
+    if (!A.scanning) {
         for (int i = 0; i < (int)res.size(); i++) {
             const Discovered& d = res[i];
             bool saved = false;
             for (auto& c : A.store.cams) saved |= c.host == d.host;
-            ImGui::PushID(i);
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn();
-            ImGui::TextUnformatted(d.host.c_str());
-            ImGui::TableNextColumn();
-            ImGui::TextUnformatted(d.model.empty() ? tr("ONVIF camera") : d.model.c_str());
-            ImGui::TableNextColumn();
-            if (saved) ImGui::TextDisabled("%s", tr("saved"));
-            else if (ImGui::SmallButton(tr("Add"))) begin_edit(-1, &d);
+            ImGui::PushID(1000 + i);
+            card_begin("##found", card_h);
+            const char* l = saved ? tr("already added") : tr("Add");
+            const float bw = button_width(l) + px(12), w = ImGui::GetWindowWidth();
+            std::string title = d.model.empty() ? trs("ONVIF camera") : "Tapo " + d.model;
+            card_text(ui::Icon::Videocam, saved ? ui::kMuted : ui::kAccentHover, title.c_str(), d.host.c_str(), bw, card_h);
+            if (saved) {
+                ImGui::SetCursorPos(ImVec2(w - bw + ImGui::GetStyle().FramePadding.x, (card_h - ImGui::GetFontSize()) * 0.5f));
+                ImGui::TextDisabled("%s", l);
+            } else {
+                ImGui::SetCursorPos(ImVec2(w - bw, (card_h - ImGui::GetFrameHeight()) * 0.5f));
+                if (ui::primary_button(l)) begin_edit(-1, &d);
+            }
+            ImGui::EndChild();
             ImGui::PopID();
         }
-        ImGui::EndTable();
     }
-    ImGui::Spacing();
-    ImGui::TextWrapped("%s", tr("Tapo cameras need a Camera Account for access from other apps: Tapo app > camera > "
-                       "Settings > Advanced Settings > Camera Account. Use those credentials here – not your "
-                       "TP-Link ID."));
+    ImGui::Dummy(ImVec2(0, px(6)));
+    hint_box(tr("Tapo cameras need a Camera Account for access from other apps: Tapo app > camera > "
+                "Settings > Advanced Settings > Camera Account. Use those credentials here – not your "
+                "TP-Link ID."));
+    ImGui::EndChild();
+
+    const float bw = footer_begin(1);
+    if (ImGui::Button(tr("Close"), ImVec2(bw, 0)) || enter_pressed()) A.show_cams = false;
     ImGui::End();
+}
+
+static void field_label(const char* text) {
+    ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(ImGui::GetStyle().ItemSpacing.x, px(3)));
+    ImGui::TextUnformatted(text);
+    ImGui::PopStyleVar();
+}
+
+// Marks the next input as invalid (red frame). Pair with pop_invalid().
+static void push_invalid(bool bad) {
+    ImGui::PushStyleColor(ImGuiCol_Border, bad ? ui::kErr : ImVec4(0, 0, 0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_FrameBorderSize, bad ? px(1.5f) : 0.0f);
+}
+
+static void pop_invalid() {
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
 }
 
 static void ui_edit() {
     if (!A.edit_open) return;
-    ImGuiIO& io = ImGui::GetIO();
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Appearing,
-                            ImVec2(0.5f, 0.5f));
-    ImGui::SetNextWindowFocus();
-    if (!ImGui::Begin((trs(A.edit_idx >= 0 ? "Edit camera" : "Add camera") + "###edit").c_str(), &A.edit_open,
-                      ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) {
-        ImGui::End();
-        return;
-    }
-    ImGui::PushItemWidth(280);
-    ImGui::InputText(tr("Name"), &A.edit.name);
-    ImGui::InputText(tr("IP address / host"), &A.edit.host);
-    ImGui::InputText(tr("User"), &A.edit.user);
-    ImGui::InputText(tr("Password"), &A.edit.password, ImGuiInputTextFlags_Password);
-    ImGui::TextDisabled("%s", tr("Camera Account from the Tapo app (Advanced Settings)"));
-    if (ImGui::TreeNode(tr("Advanced"))) {
-        ImGui::InputInt(tr("RTSP port"), &A.edit.rtsp_port, 0);
-        ImGui::InputInt(tr("ONVIF port"), &A.edit.onvif_port, 0);
-        ImGui::InputText(tr("HD stream path"), &A.edit.stream_hd);
-        ImGui::InputText(tr("SD stream path"), &A.edit.stream_sd);
-        ImGui::TreePop();
-    }
-    ImGui::PopItemWidth();
-    ImGui::Spacing();
-    ImGui::BeginDisabled(A.testing || A.edit.host.empty());
-    if (ImGui::Button(A.testing ? tr("Testing...") : tr("Test login"))) start_test();
-    ImGui::EndDisabled();
-    {
-        std::lock_guard<std::mutex> lk(A.test_mx);
-        if (!A.test_msg.empty() && !A.testing) {
-            ImGui::SameLine();
-            ImGui::TextColored(A.test_ok ? kGreen : kRed, "%s", A.test_msg.c_str());
-        }
-    }
-    ImGui::Separator();
-    ImGui::BeginDisabled(trim_ws(A.edit.host).empty());
-    if (ImGui::Button(tr("Save"))) save_edit();
-    ImGui::EndDisabled();
+    if (!begin_dialog(A.edit_idx >= 0 ? "Edit camera" : "Add camera", "edit", &A.edit_open, 500, 0)) return;
+    const bool appearing = ImGui::IsWindowAppearing();
+    const float full = -FLT_MIN;
+
+    ui::heading(tr("Connection"));
+    field_label(tr("Name"));
+    ImGui::SetNextItemWidth(full);
+    if (appearing) ImGui::SetKeyboardFocusHere();
+    ImGui::InputTextWithHint("##name", tr("e.g. Living room"), &A.edit.name);
+
+    field_label(tr("IP address or host name"));
+    const char* host_err = host_problem(A.edit.host);
+    // an empty address is only an error once the user tried to save
+    const bool show_host_err = host_err && (A.edit_tried || !trim_ws(A.edit.host).empty());
+    push_invalid(show_host_err);
+    ImGui::SetNextItemWidth(full);
+    ImGui::InputTextWithHint("##host", "192.0.2.10", &A.edit.host);
+    pop_invalid();
+    if (show_host_err) status_line(ui::Icon::Warning, ui::kErr, host_err);
+
+    ImGui::Dummy(ImVec2(0, px(4)));
+    ui::heading(tr("Camera Account"));
+    ui::text_muted(tr("Not your TP-Link ID: create a Camera Account in the Tapo app under camera > Settings > "
+                      "Advanced Settings > Camera Account and enter it here."));
+    field_label(tr("User name"));
+    ImGui::SetNextItemWidth(full);
+    ImGui::InputText("##user", &A.edit.user);
+    field_label(tr("Password"));
+    const char* pw_label = A.edit_show_pw ? tr("Hide") : tr("Show");
+    const float pw_btn = std::max(button_width(tr("Hide")), button_width(tr("Show")));
+    ImGui::SetNextItemWidth(-(pw_btn + ImGui::GetStyle().ItemSpacing.x));
+    ImGui::InputText("##pw", &A.edit.password, A.edit_show_pw ? 0 : ImGuiInputTextFlags_Password);
     ImGui::SameLine();
-    if (ImGui::Button(tr("Cancel"))) A.edit_open = false;
+    if (ImGui::Button((std::string(pw_label) + "###showpw").c_str(), ImVec2(pw_btn, 0))) A.edit_show_pw = !A.edit_show_pw;
+
+    ImGui::Dummy(ImVec2(0, px(2)));
+    const bool rtsp_bad = !port_ok(A.edit.rtsp_port), onvif_bad = !port_ok(A.edit.onvif_port);
+    if (A.edit_tried && (rtsp_bad || onvif_bad)) ImGui::SetNextItemOpen(true);
+    ImGui::PushStyleColor(ImGuiCol_Header, ImVec4(0, 0, 0, 0));
+    bool adv = ImGui::TreeNodeEx("##adv", ImGuiTreeNodeFlags_SpanAvailWidth | ImGuiTreeNodeFlags_NoTreePushOnOpen, "%s", tr("Advanced"));
+    ImGui::PopStyleColor();
+    if (adv) {
+        ui::text_muted(tr("The defaults fit all Tapo cameras. Change them only if you know you have to."));
+        const float half = std::floor((ImGui::GetContentRegionAvail().x - ImGui::GetStyle().ItemSpacing.x) * 0.5f);
+        ImGui::BeginGroup();
+        field_label(tr("RTSP port (video)"));
+        push_invalid(rtsp_bad);
+        ImGui::SetNextItemWidth(half);
+        ImGui::InputInt("##rtsp", &A.edit.rtsp_port, 0);
+        pop_invalid();
+        ImGui::EndGroup();
+        ImGui::SameLine();
+        ImGui::BeginGroup();
+        field_label(tr("ONVIF port (pan/tilt)"));
+        push_invalid(onvif_bad);
+        ImGui::SetNextItemWidth(half);
+        ImGui::InputInt("##onvif", &A.edit.onvif_port, 0);
+        pop_invalid();
+        ImGui::EndGroup();
+        if (rtsp_bad || onvif_bad) status_line(ui::Icon::Warning, ui::kErr, tr("Ports must be between 1 and 65535."));
+        ImGui::BeginGroup();
+        field_label(tr("HD stream path"));
+        ImGui::SetNextItemWidth(half);
+        ImGui::InputTextWithHint("##hd", "stream1", &A.edit.stream_hd);
+        ImGui::EndGroup();
+        ImGui::SameLine();
+        ImGui::BeginGroup();
+        field_label(tr("SD stream path"));
+        ImGui::SetNextItemWidth(half);
+        ImGui::InputTextWithHint("##sd", "stream2", &A.edit.stream_sd);
+        ImGui::EndGroup();
+    }
+
+    ImGui::Dummy(ImVec2(0, px(2)));
+    ImGui::BeginDisabled(A.testing || host_err != nullptr);
+    if (ImGui::Button(tr("Test connection"))) start_test();
+    ImGui::EndDisabled();
+    if (A.testing) {
+        ImGui::SameLine();
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (ImGui::GetFrameHeight() - px(18)) * 0.5f);
+        ui::spinner(px(9), ui::kAccent);
+        ImGui::SameLine();
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() - (ImGui::GetFrameHeight() - px(18)) * 0.5f);
+        ImGui::AlignTextToFramePadding();
+        ui::text_muted(tr("Testing..."));
+    } else {
+        std::lock_guard<std::mutex> lk(A.test_mx);
+        if (!A.test_msg.empty()) status_line(A.test_ok ? ui::Icon::Check : ui::Icon::Error, A.test_ok ? ui::kOk : ui::kErr, A.test_msg.c_str());
+    }
+
+    ImGui::Dummy(ImVec2(0, px(2)));
+    const float bw = footer_begin(2);
+    if (ImGui::Button(tr("Cancel"), ImVec2(bw, 0))) A.edit_open = false;
+    ImGui::SameLine();
+    if (ui::primary_button(tr("Save"), ImVec2(bw, 0)) || enter_pressed()) save_edit();
     ImGui::End();
 }
 
-static void ui_settings() {
-    if (!A.show_settings) return;
-    ImGuiIO& io = ImGui::GetIO();
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Appearing,
-                            ImVec2(0.5f, 0.5f));
-    if (!ImGui::Begin((trs("Settings") + "###settings").c_str(), &A.show_settings, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) {
-        ImGui::End();
-        return;
+// ---------------------------------------------------------------- settings
+
+static bool g_restart_note = false;  // a setting marked with * was shown on this page
+
+static bool nav_item(const char* label, bool selected) {
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    const float w = ImGui::GetContentRegionAvail().x, h = px(38);
+    bool pressed = ImGui::InvisibleButton(label, ImVec2(w, h));
+    bool hov = ImGui::IsItemHovered();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    if (selected) {
+        dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), rgba(ui::kAccent, 0.17f), px(9));
+        dl->AddRectFilled(ImVec2(p.x + px(4), p.y + px(10)), ImVec2(p.x + px(7), p.y + h - px(10)), rgba(ui::kAccent), px(2));
+    } else if (hov) {
+        dl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), IM_COL32(255, 255, 255, 16), px(9));
     }
-    Settings& s = A.set_edit;
-    ImGui::PushItemWidth(240);
-    ImGui::SeparatorText(tr("Language"));
+    ImFont* f = selected ? ui::font_bold : ui::font_body;
+    ImVec2 a(p.x + px(16), p.y + (h - f->FontSize) * 0.5f);
+    ImGui::PushFont(f);
+    ImGui::RenderTextEllipsis(dl, a, ImVec2(p.x + w - px(6), a.y + f->FontSize), p.x + w - px(6), p.x + w - px(6), label, nullptr, nullptr);
+    ImGui::PopFont();
+    return pressed;
+}
+
+static bool settings_table() {
+    ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(px(4), px(8)));
+    bool r = ImGui::BeginTable("##rows", 2, ImGuiTableFlags_BordersInnerH | ImGuiTableFlags_SizingFixedFit);
+    if (!r) {
+        ImGui::PopStyleVar();
+        return false;
+    }
+    const float ctl = std::min(px(250), ImGui::GetContentRegionAvail().x * 0.46f);
+    ImGui::TableSetupColumn("label", ImGuiTableColumnFlags_WidthStretch);
+    ImGui::TableSetupColumn("control", ImGuiTableColumnFlags_WidthFixed, ctl);
+    return true;
+}
+
+static void settings_table_end() {
+    ImGui::EndTable();
+    ImGui::PopStyleVar();
+}
+
+// Label with a grey explanation on the left; the caller draws the control afterwards.
+static void setting_row(const char* label, const char* help, bool restarts_stream = false) {
+    ImGui::TableNextRow();
+    ImGui::TableNextColumn();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(label);
+    if (restarts_stream) {
+        ImGui::SameLine(0, px(5));
+        ImGui::TextColored(ui::kWarn, "*");
+        g_restart_note = true;
+    }
+    if (help) {
+        ImGui::SetCursorPosY(ImGui::GetCursorPosY() - ImGui::GetStyle().ItemSpacing.y + px(1));
+        ui::text_muted(help);
+    }
+    ImGui::TableNextColumn();
+    ImGui::SetNextItemWidth(-FLT_MIN);
+}
+
+static bool row_toggle(const char* id, bool* v) {
+    ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - px(44));
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + (ImGui::GetFrameHeight() - px(24)) * 0.5f);
+    return ui::toggle(id, v);
+}
+
+static void settings_general(Settings& s) {
+    if (!settings_table()) return;
+    setting_row(tr("Language"), tr("Language of the user interface."));
     {
         const auto& langs = languages();
         int li = 0;
@@ -637,128 +1211,459 @@ static void ui_settings() {
             ImGui::EndCombo();
         }
     }
-    ImGui::SeparatorText(tr("Stream"));
-    int q = s.start_sd ? 1 : 0;
-    ImGui::RadioButton(tr("Start in HD"), &q, 0);
-    ImGui::SameLine();
-    ImGui::RadioButton(tr("Start in SD"), &q, 1);
-    s.start_sd = q == 1;
-    int tp = s.transport == "udp" ? 1 : 0;
-    ImGui::RadioButton(tr("TCP (robust)"), &tp, 0);
-    ImGui::SameLine();
-    ImGui::RadioButton(tr("UDP (lowest latency, needs good Wi-Fi)"), &tp, 1);
-    s.transport = tp ? "udp" : "tcp";
-    ImGui::SliderInt(tr("Decoder threads"), &s.decoder_threads, 1, 8);
-    tooltip(tr("1 = lowest latency. 2 or more spreads the work on slow CPUs (adds ~1 frame delay)."));
-    ImGui::SliderInt(tr("Switch HD/SD after errors"), &s.failover_after, 0, 5);
-    tooltip(tr("If a stream fails this many times in a row, switch to the other one (0 = never)."));
-    ImGui::SliderFloat(tr("Connect timeout (s)"), &s.startup_timeout, 3, 30, "%.0f");
-    ImGui::SliderFloat(tr("Stall timeout (s)"), &s.stall_timeout, 2, 30, "%.0f");
-    ImGui::Checkbox(tr("Sound on at start"), &s.audio);
-    ImGui::SeparatorText(tr("Pan/Tilt"));
-    ImGui::SliderFloat(tr("Speed"), &s.ptz_speed, 0.1f, 1.0f, "%.2f");
-    ImGui::Checkbox(tr("Invert directions (ceiling mount)"), &s.ptz_invert);
-    ImGui::SeparatorText(tr("Local storage"));
-    ImGui::InputText(tr("Snapshots & recordings"), &s.media_dir);
-    ImGui::PopItemWidth();
-    ImGui::TextDisabled("%s%s%s", tr("Config file: "), A.store.path.c_str(), A.store.portable ? tr(" (portable)") : "");
-    ImGui::Separator();
-    if (ImGui::Button(tr("Save"))) {
-        const Settings& o = A.store.set;
-        bool reopen = o.transport != s.transport || o.decoder_threads != s.decoder_threads ||
-                      o.startup_timeout != s.startup_timeout || o.stall_timeout != s.stall_timeout ||
-                      o.failover_after != s.failover_after;
-        s.last_camera = o.last_camera;
-        if (s.media_dir.empty()) s.media_dir = default_media_dir();
-        A.store.set = s;
-        set_language(s.language);
-        if (!A.store.save()) notify(tr("Could not save ") + A.store.path);
-        A.show_settings = false;
-        if (reopen && cur_cam()) open_camera(A.cur);
+    settings_table_end();
+    ImGui::Dummy(ImVec2(0, px(4)));
+    ImGui::TextUnformatted(tr("Folder for photos and recordings"));
+    ImGui::SetNextItemWidth(-FLT_MIN);
+    ImGui::InputTextWithHint("##media", default_media_dir().c_str(), &s.media_dir);
+    ui::text_muted(tr("Photos (JPEG) and recordings (MKV) are saved here. Leave empty for the default folder."));
+}
+
+static void settings_video(Settings& s) {
+    if (!settings_table()) return;
+    setting_row(tr("Quality at start"), tr("HD is sharper, SD needs less bandwidth and CPU."));
+    {
+        int q = s.start_sd ? 1 : 0;
+        const char* l[] = {"HD", "SD"};
+        ui::segmented("##q", &q, l, 2);
+        s.start_sd = q == 1;
     }
+    setting_row(tr("Sound on at start"), tr("Play the camera's microphone right away."));
+    row_toggle("##audio", &s.audio);
+    setting_row(tr("Transport"), tr("TCP is robust. UDP has the lowest delay but needs good Wi-Fi."), true);
+    {
+        int tp = s.transport == "udp" ? 1 : 0;
+        const char* l[] = {"TCP", "UDP"};
+        ui::segmented("##tp", &tp, l, 2);
+        s.transport = tp ? "udp" : "tcp";
+    }
+    setting_row(tr("Decoder threads"), tr("1 = lowest delay. 2 or more spreads the work on slow CPUs (about 1 frame more delay)."), true);
+    ImGui::SliderInt("##threads", &s.decoder_threads, 1, 8, "%d", ImGuiSliderFlags_AlwaysClamp);
+    setting_row(tr("Connect timeout"), tr("How long to wait for the first picture."), true);
+    ImGui::SliderFloat("##startup", &s.startup_timeout, 3, 30, "%.0f s", ImGuiSliderFlags_AlwaysClamp);
+    setting_row(tr("Stall timeout"), tr("Reconnect when no data arrived for this long."), true);
+    ImGui::SliderFloat("##stall", &s.stall_timeout, 2, 30, "%.0f s", ImGuiSliderFlags_AlwaysClamp);
+    setting_row(tr("Switch HD/SD after errors"), tr("If a stream fails this many times in a row, switch to the other one (0 = never)."), true);
+    ImGui::SliderInt("##failover", &s.failover_after, 0, 5, "%d", ImGuiSliderFlags_AlwaysClamp);
+    settings_table_end();
+}
+
+static void settings_control(Settings& s) {
+    if (!settings_table()) return;
+    setting_row(tr("Pan/tilt speed"), tr("Speed for the arrow keys and the on-screen control. Hold Shift for full speed."));
+    {
+        int pct = (int)std::lround(s.ptz_speed * 100);
+        if (ImGui::SliderInt("##speed", &pct, 10, 100, "%d %%", ImGuiSliderFlags_AlwaysClamp)) s.ptz_speed = pct / 100.0f;
+    }
+    setting_row(tr("Invert directions"), tr("For cameras mounted upside down on the ceiling."));
+    row_toggle("##invert", &s.ptz_invert);
+    settings_table_end();
+    ImGui::Dummy(ImVec2(0, px(4)));
+    hint_box(tr("Saved positions (keys 1 to 8) are set up in the Tapo app."));
+}
+
+static void settings_updates(Settings& s) {
+    UpdateState st = g_upd.state();
+    UpdateInfo inf = g_upd.info();
+    const bool busy = st == UpdateState::Checking || st == UpdateState::Downloading;
+
+    if (settings_table()) {
+        setting_row(tr("Check for updates at startup"), tr("Asks GitHub once a day whether a new version exists."));
+        row_toggle("##check", &s.update_check);
+        ImGui::BeginDisabled(!s.update_check);
+        setting_row(tr("Install updates automatically"), tr("New versions are downloaded in the background and used after the next restart."));
+        row_toggle("##auto", &s.update_auto);
+        ImGui::EndDisabled();
+        settings_table_end();
+    }
+    ImGui::Dummy(ImVec2(0, px(4)));
+
+    ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::kCard);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(14), px(12)));
+    ImGui::BeginChild("##upd", ImVec2(0, 0), ImGuiChildFlags_Borders | ImGuiChildFlags_AutoResizeY | ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGui::PopStyleVar();
+    ImGui::PopStyleColor();
+    {
+        const char* l = tr("Check now");
+        const float bx = ImGui::GetCursorPosX() + ImGui::GetContentRegionAvail().x - button_width(l);
+        ImGui::AlignTextToFramePadding();
+        ImGui::Text("%s %s", tr("Installed version:"), APP_VERSION);
+        ImGui::SameLine(bx);
+        ImGui::BeginDisabled(busy);
+        if (ImGui::Button(l)) {
+            A.banner_dismissed.clear();
+            g_upd.check();
+        }
+        ImGui::EndDisabled();
+    }
+    ImGui::Separator();
+    std::string ver = inf.version.empty() ? "?" : inf.version;
+    auto msg = [&](const char* en) {  // "%s" in the translation stands for the version
+        std::string m = tr(en);
+        size_t p = m.find("%s");
+        if (p != std::string::npos) m.replace(p, 2, ver);
+        return m;
+    };
+    switch (st) {
+        case UpdateState::Idle:
+            if (A.store.set.update_last > 0) {
+                time_t t = (time_t)A.store.set.update_last;
+                struct tm tm;
+                localtime_r(&t, &tm);
+                char b[48];
+                strftime(b, sizeof b, language() == "de" ? "%d.%m.%Y, %H:%M" : "%Y-%m-%d %H:%M", &tm);
+                ui::text_muted((trs("Last checked: ") + b).c_str());
+            } else {
+                ui::text_muted(tr("Not checked yet."));
+            }
+            break;
+        case UpdateState::Checking:
+            ui::spinner(px(9), ui::kAccent);
+            ImGui::SameLine();
+            ImGui::TextUnformatted(tr("Checking for updates..."));
+            break;
+        case UpdateState::UpToDate: status_line(ui::Icon::Check, ui::kOk, tr("You have the latest version.")); break;
+        case UpdateState::Available: {
+            const bool skipped = !inf.version.empty() && inf.version == A.store.set.update_skip;
+            status_line(ui::Icon::Download, ui::kAccentHover, msg(skipped ? "Version %s is available (skipped)." : "Version %s is available.").c_str());
+            if (!inf.notes.empty()) {
+                ImGui::PushStyleColor(ImGuiCol_ChildBg, ui::kPanel);
+                ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(10), px(8)));
+                ImGui::BeginChild("##notes", ImVec2(0, px(130)), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding);
+                ImGui::PopStyleVar();
+                ImGui::PopStyleColor();
+                ImGui::PushTextWrapPos(0.0f);
+                ImGui::TextUnformatted(inf.notes.c_str());
+                ImGui::PopTextWrapPos();
+                ImGui::EndChild();
+            }
+            if (ui::primary_button(tr("Install"))) g_upd.install();
+            if (!skipped) {
+                ImGui::SameLine();
+                if (ImGui::Button(tr("Skip this version"))) {
+                    A.store.set.update_skip = s.update_skip = inf.version;
+                    A.store.save();
+                }
+            }
+            break;
+        }
+        case UpdateState::Downloading: {
+            ImGui::TextUnformatted(msg("Downloading version %s...").c_str());
+            float f = std::clamp(g_upd.progress(), 0.0f, 1.0f);
+            char b[16];
+            snprintf(b, sizeof b, "%d %%", (int)(f * 100 + 0.5f));
+            ImGui::ProgressBar(f, ImVec2(-FLT_MIN, 0), b);
+            break;
+        }
+        case UpdateState::Ready:
+            status_line(ui::Icon::Check, ui::kOk, msg("Version %s is installed. Restart to use it.").c_str());
+            if (ui::primary_button(tr("Restart now"))) restart_for_update();
+            break;
+        case UpdateState::Failed: {
+            status_line(ui::Icon::Error, ui::kErr, tr("The update did not work. Please try again later."));
+            std::string e = g_upd.error();
+            if (!e.empty()) ui::text_muted(e.c_str());
+            break;
+        }
+        case UpdateState::Manual: {
+            status_line(ui::Icon::Info, ui::kWarn,
+                        msg("Version %s is available, but it cannot be installed automatically here (the program "
+                            "folder is read-only). Please download it from the release page.").c_str());
+            if (!inf.page.empty()) {
+                ImGui::PushStyleColor(ImGuiCol_Text, ui::kAccentHover);
+                ImGui::PushTextWrapPos(0.0f);
+                ImGui::TextUnformatted(inf.page.c_str());
+                ImGui::PopTextWrapPos();
+                ImGui::PopStyleColor();
+                if (ImGui::Button(tr("Open page"))) open_url(inf.page);
+            }
+            std::string e = g_upd.error();
+            if (!e.empty()) ui::text_muted(e.c_str());
+            break;
+        }
+    }
+    ImGui::EndChild();
+}
+
+static void settings_about() {
+    ImGui::PushFont(ui::font_title);
+    ImGui::TextUnformatted(APP_NAME);
+    ImGui::PopFont();
     ImGui::SameLine();
-    if (ImGui::Button(tr("Cancel"))) A.show_settings = false;
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + ui::font_title->FontSize - ui::font_body->FontSize - px(2));
+    ImGui::TextDisabled("%s %s", tr("Version"), APP_VERSION);
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextUnformatted(tr("Live view and pan/tilt control for Tapo cameras – local, without cloud."));
+    ImGui::PopTextWrapPos();
+    ImGui::Dummy(ImVec2(0, px(4)));
+    if (ImGui::Button(tr("Keyboard shortcuts"))) A.show_help = true;
+    ImGui::SameLine();
+    if (ImGui::Button(tr("Project page"))) open_url("https://github.com/" APP_REPO);
+    ImGui::Dummy(ImVec2(0, px(6)));
+    ImGui::Separator();
+    ImGui::Dummy(ImVec2(0, px(2)));
+    ImGui::TextDisabled("%s%s", tr("Configuration file"), A.store.portable ? tr(" (portable)") : "");
+    ImGui::PushTextWrapPos(0.0f);
+    ImGui::TextUnformatted(A.store.path.c_str());
+    ImGui::PopTextWrapPos();
+    ImGui::Dummy(ImVec2(0, px(6)));
+    ui::text_muted(tr("Not affiliated with TP-Link. Tapo is a trademark of TP-Link."));
+    ui::text_muted(tr("Built with FFmpeg, SDL and Dear ImGui – see THIRD_PARTY.md."));
+}
+
+static void save_settings() {
+    Settings& s = A.set_edit;
+    const Settings& o = A.store.set;
+    bool reopen = o.transport != s.transport || o.decoder_threads != s.decoder_threads ||
+                  o.startup_timeout != s.startup_timeout || o.stall_timeout != s.stall_timeout ||
+                  o.failover_after != s.failover_after;
+    // these change behind the dialog's back
+    s.last_camera = o.last_camera;
+    s.update_last = o.update_last;
+    s.update_skip = o.update_skip;
+    s.media_dir = trim_ws(s.media_dir);
+    if (s.media_dir.empty()) s.media_dir = default_media_dir();
+    A.store.set = s;
+    set_language(s.language);
+    if (!A.store.save()) notify(tr("Could not save ") + A.store.path);
+    A.show_settings = false;
+    if (reopen && cur_cam()) open_camera(A.cur);
+}
+
+static void ui_settings() {
+    if (!A.show_settings || A.show_help) return;
+    if (!begin_dialog("Settings", "settings", &A.show_settings, 800, 640)) return;
+    Settings& s = A.set_edit;
+    static const char* const tabs[] = {"General", "Video & stream", "Control", "Updates", "About"};
+    const float fh = footer_height();
+    const bool narrow = ImGui::GetContentRegionAvail().x < px(520);
+
+    if (narrow) {  // small windows: categories as a drop-down instead of a sidebar
+        ImGui::SetNextItemWidth(-FLT_MIN);
+        if (ImGui::BeginCombo("##tab", tr(tabs[A.settings_tab]))) {
+            for (int i = 0; i < 5; i++)
+                if (ImGui::Selectable(tr(tabs[i]), i == A.settings_tab)) A.settings_tab = i;
+            ImGui::EndCombo();
+        }
+    } else {
+        ImGui::PushStyleVar(ImGuiStyleVar_ItemSpacing, ImVec2(0, px(3)));
+        ImGui::BeginChild("##nav", ImVec2(px(178), -fh));
+        for (int i = 0; i < 5; i++)
+            if (nav_item(tr(tabs[i]), i == A.settings_tab)) A.settings_tab = i;
+        ImGui::EndChild();
+        ImGui::PopStyleVar();
+        ImGui::SameLine(0, px(16));
+    }
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(2), 0));
+    ImGui::BeginChild("##page", ImVec2(0, -fh), ImGuiChildFlags_AlwaysUseWindowPadding);
+    ImGui::PopStyleVar();
+    ImGui::PushFont(ui::font_title);
+    ImGui::TextUnformatted(tr(tabs[A.settings_tab]));
+    ImGui::PopFont();
+    ImGui::Dummy(ImVec2(0, px(2)));
+    g_restart_note = false;
+    switch (A.settings_tab) {
+        case 0: settings_general(s); break;
+        case 1: settings_video(s); break;
+        case 2: settings_control(s); break;
+        case 3: settings_updates(s); break;
+        default: settings_about(); break;
+    }
+    if (g_restart_note) {
+        ImGui::Dummy(ImVec2(0, px(2)));
+        ImGui::TextColored(ui::kWarn, "*");
+        ImGui::SameLine(0, px(5));
+        ui::text_muted(tr("The stream reconnects briefly when you save a change here."));
+    }
+    ImGui::EndChild();
+
+    const float bw = footer_begin(2);
+    if (ImGui::Button(tr("Cancel"), ImVec2(bw, 0))) A.show_settings = false;
+    ImGui::SameLine();
+    if (ui::primary_button(tr("Save"), ImVec2(bw, 0)) || enter_pressed()) save_settings();
     ImGui::End();
 }
 
 static void ui_help() {
     if (!A.show_help) return;
-    ImGuiIO& io = ImGui::GetIO();
-    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x * 0.5f, io.DisplaySize.y * 0.5f), ImGuiCond_Appearing,
-                            ImVec2(0.5f, 0.5f));
-    if (!ImGui::Begin((trs("Help") + "###help").c_str(), &A.show_help, ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoCollapse)) {
-        ImGui::End();
-        return;
-    }
-    ImGui::Text(APP_NAME " " APP_VERSION);
-    ImGui::Separator();
-    static const char* keys[][2] = {
-        {"Arrow keys / WASD", "pan / tilt while held (Shift = fast)"},
-        {"Space", "stop pan / tilt"},
-        {"1 - 8", "go to preset (set up in the Tapo app)"},
+    if (!begin_dialog("Keyboard shortcuts", "help", &A.show_help, 600, 640)) return;
+    struct Key {
+        const char *keys, *what;  // what == nullptr: section title
+    };
+    static const Key keys[] = {
+        {"Picture and sound", nullptr},
         {"H / Tab", "switch HD / SD stream"},
         {"M", "sound on / off"},
         {"P", "snapshot (JPEG)"},
         {"V", "start / stop recording (MKV)"},
+        {"I", "show / hide stream details"},
         {"F / F11 / double-click", "fullscreen"},
-        {"PgUp / PgDn", "previous / next camera"},
         {"R", "reconnect"},
+        {"Pan and tilt", nullptr},
+        {"Arrow keys / WASD", "pan / tilt while held (Shift = fast)"},
+        {"Space", "stop pan / tilt"},
+        {"1 - 8", "go to preset (set up in the Tapo app)"},
+        {"Program", nullptr},
+        {"PgUp / PgDn", "previous / next camera"},
+        {"C", "manage cameras"},
+        {"F2", "settings"},
+        {"F1", "this help"},
         {"Esc", "close dialog / leave fullscreen"},
         {"Q / Ctrl+Q", "quit"},
     };
-    if (ImGui::BeginTable("keys", 2)) {
-        for (auto& k : keys) {
-            ImGui::TableNextRow();
-            ImGui::TableNextColumn();
-            ImGui::TextColored(kGreen, "%s", tr(k[0]));
-            ImGui::TableNextColumn();
-            ImGui::TextUnformatted(tr(k[1]));
+    ImGui::BeginChild("##body", ImVec2(0, -footer_height()));
+    bool table = false;
+    auto end_table = [&] {
+        if (table) {
+            ImGui::EndTable();
+            ImGui::PopStyleVar();
         }
-        ImGui::EndTable();
+        table = false;
+    };
+    for (auto& k : keys) {
+        if (!k.what) {
+            end_table();
+            if (&k != keys) ImGui::Dummy(ImVec2(0, px(4)));
+            ui::heading(tr(k.keys));
+            ImGui::PushStyleVar(ImGuiStyleVar_CellPadding, ImVec2(px(8), px(5)));
+            table = ImGui::BeginTable(k.keys, 2, ImGuiTableFlags_RowBg | ImGuiTableFlags_BordersInnerH);
+            if (!table) {
+                ImGui::PopStyleVar();
+                continue;
+            }
+            ImGui::TableSetupColumn("k", ImGuiTableColumnFlags_WidthFixed, std::min(px(210), ImGui::GetContentRegionAvail().x * 0.42f));
+            ImGui::TableSetupColumn("w", ImGuiTableColumnFlags_WidthStretch);
+            continue;
+        }
+        if (!table) continue;
+        ImGui::TableNextRow();
+        ImGui::TableNextColumn();
+        ImGui::PushFont(ui::font_bold);
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextUnformatted(tr(k.keys));
+        ImGui::PopTextWrapPos();
+        ImGui::PopFont();
+        ImGui::TableNextColumn();
+        ImGui::PushTextWrapPos(0.0f);
+        ImGui::TextUnformatted(tr(k.what));
+        ImGui::PopTextWrapPos();
     }
-    ImGui::Separator();
-    ImGui::TextDisabled("%s", tr("Not affiliated with TP-Link. Tapo is a trademark of TP-Link."));
+    end_table();
+    ImGui::EndChild();
+    const float bw = footer_begin(1);
+    if (ui::primary_button(tr("Close"), ImVec2(bw, 0)) || enter_pressed()) A.show_help = false;
     ImGui::End();
 }
 
-static void ui_overlays() {
+// Small card in the top right corner when a new version waits.
+static void ui_update_banner() {
+    UpdateState st = g_upd.state();
+    if (st == UpdateState::Checking || st == UpdateState::Downloading) ui::redraw_in(150);  // the updater cannot wake us
+    if (any_dialog()) return;
+    if (st != UpdateState::Ready && st != UpdateState::Available && st != UpdateState::Manual) return;
+    UpdateInfo inf = g_upd.info();
+    if (inf.version.empty() || inf.version == A.banner_dismissed) return;
+    if (st != UpdateState::Ready && inf.version == A.store.set.update_skip) return;
+
     ImGuiIO& io = ImGui::GetIO();
-    if (SDL_GetTicks() < A.toast_until && !A.toast.empty()) {
-        ImGui::SetNextWindowPos(ImVec2(12, io.DisplaySize.y - 12), ImGuiCond_Always, ImVec2(0, 1));
-        ImGui::SetNextWindowBgAlpha(0.7f);
-        ImGui::Begin("##toast", nullptr,
-                     ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
-                         ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
-                         ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoInputs);
-        ImGui::TextUnformatted(A.toast.c_str());
-        ImGui::End();
+    ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - px(14), px(14)), ImGuiCond_Always, ImVec2(1, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(12), px(8)));
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, px(14));
+    ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(px(10), px(4)));
+    ImGui::PushStyleColor(ImGuiCol_WindowBg, ui::kOverlay);
+    ImGui::Begin("##update", nullptr, kOverlayFlags | ImGuiWindowFlags_AlwaysAutoResize);
+    std::string m = tr(st == UpdateState::Ready ? "Version %s is ready" : "Version %s is available");
+    size_t p = m.find("%s");
+    if (p != std::string::npos) m.replace(p, 2, inf.version);
+    ImGui::AlignTextToFramePadding();
+    ui::icon(ui::Icon::Download, ui::kAccentHover);
+    ImGui::SameLine();
+    ImGui::AlignTextToFramePadding();
+    ImGui::TextUnformatted(m.c_str());
+    ImGui::SameLine();
+    if (st == UpdateState::Ready) {
+        if (ui::primary_button(tr("Restart"))) restart_for_update();
+    } else {
+        if (st == UpdateState::Available) {
+            if (ui::primary_button(tr("Install"))) g_upd.install();
+            ImGui::SameLine();
+        }
+        if (ImGui::Button(tr("Details"))) open_settings(3);
     }
-    if (cur_cam() && A.player->recording_wanted() && (SDL_GetTicks() / 600) % 2 == 0) {
-        ImDrawList* dl = ImGui::GetForegroundDrawList();
-        ImVec2 p(io.DisplaySize.x - 80, 56);
-        dl->AddCircleFilled(ImVec2(p.x, p.y + 9), 7, IM_COL32(230, 40, 40, 255));
-        dl->AddText(ImVec2(p.x + 14, p.y), IM_COL32(255, 255, 255, 255), "REC");
+    ImGui::SameLine();
+    {
+        ImVec2 q = ImGui::GetCursorScreenPos();
+        const float sz = ImGui::GetFrameHeight();
+        if (ImGui::InvisibleButton("##x", ImVec2(sz, sz))) A.banner_dismissed = inf.version;
+        ui::draw_icon(ImGui::GetWindowDrawList(), ui::Icon::Close, ImVec2(q.x + sz * 0.5f, q.y + sz * 0.5f), px(14),
+                      ImGui::GetColorU32(ImGui::IsItemHovered() ? ui::kText : ui::kMuted));
+        ui::tooltip(tr("Later"));
     }
+    ImGui::End();
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(3);
+}
+
+static void ui_toast() {
+    Uint32 now = SDL_GetTicks();
+    if (A.toast.empty() || now >= A.toast_until) return;
+    ImGuiIO& io = ImGui::GetIO();
+    const float in = (now - A.toast_start) / 160.0f, out = (A.toast_until - now) / 320.0f;
+    const float a = std::clamp(std::min(in, out), 0.0f, 1.0f);
+    ImFont* f = ui::font_body;
+    const float wrap = std::min(px(560), io.DisplaySize.x - px(60));
+    ImVec2 ts = f->CalcTextSizeA(f->FontSize, FLT_MAX, wrap, A.toast.c_str());
+    const ImVec2 pad(px(18), px(12));
+    ImVec2 size(ts.x + pad.x * 2, ts.y + pad.y * 2);
+    // above the toolbar; at the top while a dialog is open so it never covers the dialog's buttons
+    const float y = any_dialog() ? px(14) - (1 - a) * px(10) : toolbar_top() - px(12) - size.y + (1 - a) * px(10);
+    ImVec2 pos(std::floor((io.DisplaySize.x - size.x) * 0.5f), std::floor(y));
+    ImDrawList* dl = ImGui::GetForegroundDrawList();
+    dl->AddRectFilled(pos, ImVec2(pos.x + size.x, pos.y + size.y), rgba(ImVec4(0.13f, 0.15f, 0.18f, 0.97f), a), px(13));
+    dl->AddRect(pos, ImVec2(pos.x + size.x, pos.y + size.y), rgba(ImVec4(1, 1, 1, 0.12f), a), px(13));
+    dl->AddRectFilled(ImVec2(pos.x + px(7), pos.y + px(10)), ImVec2(pos.x + px(10), pos.y + size.y - px(10)), rgba(ui::kAccent, a), px(2));
+    dl->AddText(f, f->FontSize, ImVec2(pos.x + pad.x, pos.y + pad.y), rgba(ui::kText, a), A.toast.c_str(), nullptr, wrap);
+    if (a < 1) ui::redraw_in(0);
+    else ui::redraw_in(A.toast_until - now - 320 + 1);
 }
 
 // ------------------------------------------------------------------ input
 
 static void handle_key(const SDL_KeyboardEvent& k) {
-    if (k.repeat || ImGui::GetIO().WantTextInput) return;
+    if (k.repeat) return;
     SDL_Keycode c = k.keysym.sym;
     if (c == SDLK_ESCAPE) {
+        // an open drop-down closes first (ImGui handles that itself)
+        if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) return;
         if (A.edit_open) A.edit_open = false;
-        else if (A.show_settings) A.show_settings = false;
         else if (A.show_help) A.show_help = false;
+        else if (A.show_settings) A.show_settings = false;
         else if (A.show_cams) A.show_cams = false;
         else if (A.fullscreen) toggle_fullscreen();
         return;
     }
+    if (c == SDLK_q && (k.keysym.mod & KMOD_CTRL)) {
+        A.running = false;
+        return;
+    }
+    if (c == SDLK_F11) {
+        toggle_fullscreen();
+        return;
+    }
+    if (c == SDLK_F1) {
+        A.show_help = !A.show_help;
+        return;
+    }
+    // the remaining shortcuts belong to the live view
+    if (ImGui::GetIO().WantTextInput || any_dialog()) return;
     switch (c) {
         case SDLK_q: A.running = false; break;
-        case SDLK_f:
-        case SDLK_F11: toggle_fullscreen(); break;
-        case SDLK_F1: A.show_help = !A.show_help; break;
+        case SDLK_f: toggle_fullscreen(); break;
+        case SDLK_F2: open_settings(0); break;
+        case SDLK_c: A.show_cams = true; break;
+        case SDLK_i:
+            if (cur_cam()) A.show_info = !A.show_info;
+            break;
         case SDLK_h:
         case SDLK_TAB:
             if (cur_cam()) A.player->set_quality(!A.player->quality_sd());
@@ -785,25 +1690,6 @@ static void handle_key(const SDL_KeyboardEvent& k) {
 }
 
 // ------------------------------------------------------------------- main
-
-static void load_fonts() {
-    ImGuiIO& io = ImGui::GetIO();
-    static const ImWchar ranges[] = {0x0020, 0x00FF, 0x0100, 0x017F, 0x2010, 0x205E, 0x2190, 0x21FF, 0};
-    const char* candidates[] = {
-        "/usr/share/fonts/truetype/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/opentype/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/google-noto/NotoSans-Regular.ttf",
-        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans.ttf",
-        "/usr/share/fonts/truetype/ubuntu/Ubuntu-R.ttf",
-        "/usr/share/fonts/truetype/liberation/LiberationSans-Regular.ttf",
-    };
-    for (const char* p : candidates)
-        if (access(p, R_OK) == 0 && io.Fonts->AddFontFromFileTTF(p, 17.0f, nullptr, ranges)) return;
-    io.Fonts->AddFontDefault();
-}
 
 static int install_desktop_entry() {
     const char* h = getenv("HOME");
@@ -836,6 +1722,7 @@ static void usage() {
         "  --camera N         start with camera number N (1 = first)\n"
         "  --fullscreen       start in fullscreen\n"
         "  --lang de|en       user interface language (default: German)\n"
+        "  --no-update        do not look for a new version at startup\n"
         "  --install-desktop  add a menu entry for the current user\n"
         "  --verbose          print FFmpeg diagnostics\n"
         "  --version, --help\n\n"
@@ -845,9 +1732,24 @@ static void usage() {
            tr(kUsage));
 }
 
+// UI scale from the monitor's DPI; TAPO_DESKTOP_SCALE overrides it (e.g. 1.5).
+static float detect_scale() {
+    if (const char* e = getenv("TAPO_DESKTOP_SCALE")) {
+        float v = (float)atof(e);
+        if (v >= 0.5f && v <= 4.0f) return v;
+    }
+    float ddpi = 0, hdpi = 0, vdpi = 0;
+    if (SDL_GetDisplayDPI(0, &ddpi, &hdpi, &vdpi) != 0 || hdpi < 60 || hdpi > 500) return 1.0f;
+    // quarter steps; ordinary monitors (up to ~120 dpi) stay at 1.0
+    float s = std::floor(hdpi / 96.0f * 4.0f + 0.5f) / 4.0f;
+    return std::clamp(s < 1.3f ? 1.0f : s, 1.0f, 3.0f);
+}
+
 int main(int argc, char** argv) {
+    A.t0 = std::chrono::steady_clock::now();
+    A.argv = argv;
     std::string cfg_path, lang, unknown;
-    bool portable = false, fullscreen = false, verbose = false, help = false, install = false;
+    bool portable = false, fullscreen = false, verbose = false, help = false, install = false, no_update = false;
     int start_cam = -1;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -857,6 +1759,7 @@ int main(int argc, char** argv) {
         else if (a == "--lang" && i + 1 < argc) lang = argv[++i];
         else if (a == "--fullscreen" || a == "-f") fullscreen = true;
         else if (a == "--verbose" || a == "-v") verbose = true;
+        else if (a == "--no-update") no_update = true;
         else if (a == "--install-desktop") install = true;
         else if (a == "--help" || a == "-h") help = true;
         else if (a == "--version") {
@@ -896,20 +1799,43 @@ int main(int argc, char** argv) {
     SDL_SetHint(SDL_HINT_VIDEO_ALLOW_SCREENSAVER, "1");
     SDL_SetHint("SDL_APP_NAME", APP_NAME);
     SDL_SetHint("SDL_AUDIO_DEVICE_STREAM_NAME", "Camera audio");
-    if (SDL_Init(SDL_INIT_VIDEO | SDL_INIT_EVENTS) != 0) {
+    if (SDL_Init(SDL_INIT_EVENTS) != 0) {
         fprintf(stderr, "SDL init failed: %s\n", SDL_GetError());
         return 1;
     }
-    if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) logf("no audio: %s", SDL_GetError());
     A.ev_wake = SDL_RegisterEvents(1);
+    // The player checks SDL_WasInit(AUDIO) when a stream opens, so audio has to be up first.
+    if (SDL_InitSubSystem(SDL_INIT_AUDIO) != 0) logf("no audio: %s", SDL_GetError());
 
-    A.win = SDL_CreateWindow(APP_NAME, SDL_WINDOWPOS_CENTERED, SDL_WINDOWPOS_CENTERED, 1280, 760,
-                             SDL_WINDOW_RESIZABLE);
+    // Connect to the camera now: the network handshake runs while the window, renderer and
+    // fonts are being set up.
+    A.player = new Player(A.ev_wake);
+    A.muted = !A.store.set.audio;
+    if (!A.store.cams.empty()) {
+        int idx = start_cam >= 0 ? start_cam : A.store.set.last_camera;
+        if (idx < 0 || idx >= (int)A.store.cams.size()) idx = 0;
+        open_camera(idx);
+    }
+
+    if (SDL_InitSubSystem(SDL_INIT_VIDEO) != 0) {
+        fprintf(stderr, "SDL init failed: %s\n", SDL_GetError());
+        return 1;
+    }
+    const float scale = detect_scale();
+    int win_w = (int)(1280 * scale), win_h = (int)(760 * scale);
+    SDL_Rect ub;
+    if (SDL_GetDisplayUsableBounds(0, &ub) == 0 && ub.w > 0 && ub.h > 0) {
+        win_w = std::min(win_w, ub.w * 9 / 10);
+        win_h = std::min(win_h, ub.h * 9 / 10);
+    }
+    const Camera* first = cur_cam();
+    A.win = SDL_CreateWindow(first ? (first->name + " – " APP_NAME).c_str() : APP_NAME, SDL_WINDOWPOS_CENTERED,
+                             SDL_WINDOWPOS_CENTERED, win_w, win_h, SDL_WINDOW_RESIZABLE);
     if (!A.win) {
         fprintf(stderr, "cannot create window: %s\n", SDL_GetError());
         return 1;
     }
-    SDL_SetWindowMinimumSize(A.win, 480, 320);
+    SDL_SetWindowMinimumSize(A.win, (int)(480 * scale), (int)(320 * scale));
     A.ren = SDL_CreateRenderer(A.win, -1, SDL_RENDERER_ACCELERATED | SDL_RENDERER_PRESENTVSYNC);
     if (!A.ren) A.ren = SDL_CreateRenderer(A.win, -1, SDL_RENDERER_SOFTWARE);
     if (!A.ren) {
@@ -918,43 +1844,49 @@ int main(int argc, char** argv) {
     }
     SDL_RendererInfo ri;
     if (SDL_GetRendererInfo(A.ren, &ri) == 0) logf("renderer: %s", ri.name);
+    const int t_window = ms_since_start();
 
     IMGUI_CHECKVERSION();
     ImGui::CreateContext();
     ImGuiIO& io = ImGui::GetIO();
     io.IniFilename = nullptr;
-    ImGui::StyleColorsDark();
-    ImGuiStyle& st = ImGui::GetStyle();
-    st.WindowRounding = 8;
-    st.FrameRounding = 5;
-    st.PopupRounding = 5;
-    st.GrabRounding = 5;
-    st.WindowBorderSize = 0;
-    st.FramePadding = ImVec2(10, 6);
-    st.ItemSpacing = ImVec2(8, 7);
-    load_fonts();
+    ui::apply_theme(scale);
+    ui::load_fonts();
     ImGui_ImplSDL2_InitForSDLRenderer(A.win, A.ren);
     ImGui_ImplSDLRenderer2_Init(A.ren);
 
-    A.player = new Player(A.ev_wake);
-    A.muted = !A.store.set.audio;
     if (fullscreen) toggle_fullscreen();
 
-    if (A.store.cams.empty()) {
-        A.show_cams = true;
-        start_scan();
-    } else {
-        int idx = start_cam >= 0 ? start_cam : A.store.set.last_camera;
-        if (idx < 0 || idx >= (int)A.store.cams.size()) idx = 0;
-        open_camera(idx);
+    // Look for a new version at most once a day; the updater works on its own thread.
+    if (!no_update && A.store.set.update_check && (long long)time(nullptr) - A.store.set.update_last >= 86400) {
+        A.store.set.update_last = (long long)time(nullptr);
+        A.store.save();
+        if (A.store.set.update_auto) g_upd.check_and_install();
+        else g_upd.check();
     }
 
     A.last_mouse = SDL_GetTicks();
+    int extra_frames = 2;   // frames still to draw after the current one (ImGui needs a few to settle)
+    unsigned sleep_ms = 0;  // how long the UI can stay untouched
+    Uint32 last_frame = 0;
+    bool first_frame = true;
     while (A.running) {
+        // Sleep until something happens: input, a new video picture (ev_wake) or a timer of the UI.
         SDL_Event e;
-        if (SDL_WaitEventTimeout(&e, 30)) {
+        int timeout = extra_frames > 0 ? 0 : (int)std::min<unsigned>(sleep_ms, 5000);
+        if (timeout < 16) {  // animating: at most ~60 pictures per second, even without vsync
+            Uint32 since = SDL_GetTicks() - last_frame;
+            timeout = since >= 16 ? 0 : (int)(16 - since);
+        }
+        bool woke = false;
+        if (SDL_WaitEventTimeout(&e, timeout)) {
             do {
+                if (e.type == A.ev_wake) {
+                    woke = true;
+                    continue;
+                }
                 ImGui_ImplSDL2_ProcessEvent(&e);
+                extra_frames = 2;
                 switch (e.type) {
                     case SDL_QUIT: A.running = false; break;
                     case SDL_KEYDOWN: handle_key(e.key); break;
@@ -962,7 +1894,7 @@ int main(int argc, char** argv) {
                     case SDL_MOUSEBUTTONDOWN:
                         A.last_mouse = SDL_GetTicks();
                         if (e.button.button == SDL_BUTTON_LEFT && e.button.clicks == 2 &&
-                            !ImGui::GetIO().WantCaptureMouse)
+                            !ImGui::GetIO().WantCaptureMouse && !any_dialog())
                             toggle_fullscreen();
                         break;
                     case SDL_WINDOWEVENT:
@@ -971,37 +1903,77 @@ int main(int argc, char** argv) {
                     default: break;
                 }
             } while (SDL_PollEvent(&e));
+            // a flood of input must not turn into a flood of frames when vsync is missing
+            Uint32 since = SDL_GetTicks() - last_frame;
+            if (since < 5) SDL_Delay(5 - since);
+        } else if (extra_frames > 0) {
+            extra_frames--;
         }
 
+        bool new_picture = false;
         if (cur_cam()) {
             if (AVFrame* f = A.player->fetch_frame()) {
                 upload(f);
                 if (A.shown) av_frame_free(&A.shown);
                 A.shown = f;
+                new_picture = true;
+                if (!A.first_picture) {
+                    A.first_picture = true;
+                    logf("startup: first picture after %d ms", ms_since_start());
+                }
             }
         }
+        // a wake-up without a picture is a status change: give auto-sized windows a second frame
+        if (woke && !new_picture) extra_frames = std::max(extra_frames, 1);
+        last_frame = SDL_GetTicks();
 
         ImGui_ImplSDLRenderer2_NewFrame();
         ImGui_ImplSDL2_NewFrame();
         ImGui::NewFrame();
+        ui::take_redraw();
+        // ImGui spreads a burst of key/mouse events over several frames; keep drawing until it is through
+        if (ImGui::GetCurrentContext()->InputEventsQueue.Size > 0) ui::redraw_in(0);
 
-        bool active = SDL_GetTicks() - A.last_mouse < 3000;
-        bool show_controls = active || any_dialog() || !cur_cam() || !A.player->live() || io.WantCaptureMouse;
-        if (show_controls) {
-            ui_toolbar();
-            ui_ptz();
-        } else {
-            A.pad_x = A.pad_y = 0;
+        const bool dialog = any_dialog();
+        const Uint32 idle = SDL_GetTicks() - A.last_mouse;
+        const bool live = cur_cam() && A.player->live();
+        if (const Camera* c = cur_cam()) {
+            // While a picture is shown the player only speaks up when something goes wrong
+            // (e.g. a recording that cannot be written); pass that on as a toast.
+            std::string st = A.player->status();
+            if (st != A.last_status) {
+                if (live && !st.empty() && st.compare(0, c->name.size() + 4, c->name + " · ") != 0) show_toast(st);
+                A.last_status = st;
+            }
         }
+        // controls hide after 3 s without mouse movement while a picture is shown
+        const bool want_controls = !dialog && (idle < 3000 || !live || io.WantCaptureMouse);
+        if (want_controls && live && !io.WantCaptureMouse) ui::redraw_in(3000 - idle + 1);
+        {
+            const float target = want_controls ? 1.0f : 0.0f, step = std::min(io.DeltaTime, 0.05f) * 7.0f;
+            if (A.ctl_alpha < target) A.ctl_alpha = std::min(target, A.ctl_alpha + step);
+            else if (A.ctl_alpha > target) A.ctl_alpha = std::max(target, A.ctl_alpha - step);
+            if (A.ctl_alpha != target) ui::redraw_in(0);
+        }
+        const float alpha = A.ctl_alpha;
+
+        if (dialog) ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(0, 0, 0, 150));
+        else ui_status_chips(alpha);
+        ui_toolbar(alpha);
+        ui_ptz(alpha);
         ui_center_status();
+        ui_welcome();
         ui_cameras();
-        ui_edit();
         ui_settings();
         ui_help();
-        ui_overlays();
-        if (A.fullscreen && !show_controls) ImGui::SetMouseCursor(ImGuiMouseCursor_None);
+        ui_edit();
+        ui_update_banner();
+        ui_toast();
+        if (io.WantTextInput) ui::redraw_in(250);  // blinking text cursor
+        if (A.fullscreen && !want_controls && !dialog) ImGui::SetMouseCursor(ImGuiMouseCursor_None);
         ImGui::Render();
         ptz_update();
+        sleep_ms = ui::take_redraw();
 
         SDL_RenderSetScale(A.ren, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
         SDL_SetRenderDrawColor(A.ren, 0, 0, 0, 255);
@@ -1012,8 +1984,13 @@ int main(int argc, char** argv) {
         }
         ImGui_ImplSDLRenderer2_RenderDrawData(ImGui::GetDrawData(), A.ren);
         SDL_RenderPresent(A.ren);
+        if (first_frame) {
+            first_frame = false;
+            logf("startup: window after %d ms, first frame after %d ms", t_window, ms_since_start());
+        }
     }
 
+    g_upd.shutdown();
     stop_ptz_motion();
     A.ptz.close();
     A.player->close();
