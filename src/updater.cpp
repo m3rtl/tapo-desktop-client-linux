@@ -463,7 +463,7 @@ struct Updater::Impl {
         long long bsize;
         {
             std::lock_guard<std::mutex> l(mu);
-            if (state != UpdateState::Available && state != UpdateState::Failed) return;
+            if (state != UpdateState::Available && state != UpdateState::Failed && state != UpdateState::Downloading) return;
             if (info.version.empty()) return;
             burl = bin_url; surl = sums_url; bsize = bin_size; ver = info.version;
         }
@@ -525,6 +525,16 @@ struct Updater::Impl {
         {
             std::lock_guard<std::mutex> l(mu);
             if (busy || cancel) return;
+            // publish the new state before returning so the UI keeps polling from its very next frame
+            if (chk) {
+                state = UpdateState::Checking;
+            } else if ((state == UpdateState::Available || state == UpdateState::Failed) && !info.version.empty()) {
+                state = UpdateState::Downloading;
+                progress = 0;
+            } else {
+                return;
+            }
+            error.clear();
             busy = true;
             old = std::move(th);
         }
