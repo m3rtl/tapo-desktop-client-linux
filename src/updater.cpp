@@ -384,7 +384,7 @@ struct Updater::Impl {
         return true;
     }
 
-    void do_check() {
+    void do_check(bool then_install) {
         set_state(UpdateState::Checking);
         const char* env = getenv("TAPO_UPDATE_API");  // test hook: alternative release JSON URL
         std::string url = (env && *env) ? env : std::string("https://api.github.com/repos/") + APP_REPO + "/releases/latest";
@@ -414,7 +414,8 @@ struct Updater::Impl {
                 else if (n == ASSET_SUMS) sums_url = x.str("browser_download_url");
             }
         progress = 0;
-        state = UpdateState::Available;
+        // with an install pending go straight on, so the UI never sees an idle Available in between
+        state = then_install ? UpdateState::Downloading : UpdateState::Available;
         error.clear();
     }
 
@@ -542,7 +543,7 @@ struct Updater::Impl {
         std::lock_guard<std::mutex> l(mu);
         if (cancel) { busy = false; return; }  // shutdown() ran meanwhile; it must find th assigned or never started
         th = std::thread([this, chk, inst] {
-            if (chk) do_check();
+            if (chk) do_check(inst);
             if (inst) do_install();
             std::lock_guard<std::mutex> l2(mu);
             busy = false;

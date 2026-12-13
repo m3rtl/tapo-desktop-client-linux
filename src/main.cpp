@@ -1656,6 +1656,7 @@ static void handle_key(const SDL_KeyboardEvent& k) {
     }
     // the remaining shortcuts belong to the live view
     if (ImGui::GetIO().WantTextInput || any_dialog()) return;
+    if (k.keysym.mod & (KMOD_CTRL | KMOD_ALT | KMOD_GUI)) return;  // keep Ctrl+C, Alt+F etc. free for the desktop
     switch (c) {
         case SDLK_q: A.running = false; break;
         case SDLK_f: toggle_fullscreen(); break;

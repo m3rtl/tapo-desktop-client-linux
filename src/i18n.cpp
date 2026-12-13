@@ -115,7 +115,6 @@ const Table kGerman = {
     {"sound on / off", "Ton an / aus"},
     {"snapshot (JPEG)", "Foto (JPEG)"},
     {"start / stop recording (MKV)", "Aufnahme starten / beenden (MKV)"},
-    {"F / F11 / double-click", "F / F11 / Doppelklick"},
     {"fullscreen", "Vollbild"},
     {"PgUp / PgDn", "Bild auf / Bild ab"},
     {"previous / next camera", "vorherige / nächste Kamera"},
