@@ -12,6 +12,7 @@ extern "C" {
 #include <SDL.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <unistd.h>
 #include <vector>
@@ -140,7 +141,7 @@ int Player::interrupt_cb(void* opaque) {
 }
 
 void Player::run() {
-    int fails = 0;
+    int fails = 0, sw = 0;  // fails: backoff counter; sw: failures since the last HD/SD switch
     while (!quit_) {
         reconnect_req_ = false;
         bool got = false;
@@ -148,22 +149,24 @@ void Player::run() {
         live_ = false;
         if (quit_) break;
         if (reconnect_req_) {
-            fails = 0;
+            fails = sw = 0;
             continue;
         }
-        if (got) fails = 0;
+        if (got) fails = sw = 0;
         fails++;
+        sw++;
         std::string why = status();
         double delay;
-        if (set_.failover_after > 0 && fails >= set_.failover_after) {
+        if (set_.failover_after > 0 && sw >= set_.failover_after) {
             sd_ = !sd_;
-            fails = 0;
+            sw = 0;
             delay = 0.5;
             set_status(why + tr(" – switching to ") + (sd_ ? "SD" : "HD"));
         } else {
-            delay = std::min(1.5 * fails, 10.0);
+            // retry quickly after a dropped live stream; never for a camera that did not connect
+            delay = (got && fails == 1) ? 0.25 : std::min(1.5 * fails, 10.0);
             char b[64];
-            snprintf(b, sizeof b, "%s%.0f s", tr(" – retrying in "), delay);
+            snprintf(b, sizeof b, "%s%.0f s", tr(" – retrying in "), std::max(1.0, std::ceil(delay)));
             set_status(why + b);
         }
         for (int i = 0; i < (int)(delay * 20) && !quit_ && !reconnect_req_; i++) usleep(50000);
@@ -192,16 +195,28 @@ void Player::session(bool& got) {
     av_dict_set(&o, "rtsp_transport", set_.transport.c_str(), 0);
     av_dict_set(&o, "fflags", "nobuffer+discardcorrupt", 0);
     av_dict_set(&o, "flags", "low_delay", 0);
-    av_dict_set(&o, "max_delay", "300000", 0);
-    av_dict_set(&o, "reorder_queue_size", "16", 0);
+    // TCP is in-order: no reorder queue / delay needed. UDP keeps a small one.
+    if (set_.transport == "tcp") {
+        av_dict_set(&o, "reorder_queue_size", "0", 0);
+    } else {
+        av_dict_set(&o, "max_delay", "300000", 0);
+        av_dict_set(&o, "reorder_queue_size", "16", 0);
+    }
     av_dict_set(&o, "timeout", "5000000", 0);
-    av_dict_set(&o, "analyzeduration", "1000000", 0);
-    av_dict_set(&o, "probesize", "1000000", 0);
     av_dict_set(&o, "user_agent", APP_NAME, 0);
 
     timed_out_ = false;
     last_io_ = av_gettime_relative();
     io_timeout_ = (int64_t)(set_.startup_timeout * 1e6);
+
+    const int64_t t_open = av_gettime_relative();
+    int64_t t_info = t_open;
+    int64_t sec_t0 = 0, sec_bytes = 0, sec_frames = 0;  // 1 s window for fps / kbps
+    bool first_pkt = false;
+    {
+        std::lock_guard<std::mutex> lk(mx_);
+        stats_ = StreamStats{};
+    }
 
     int r = avformat_open_input(&fmt, url.c_str(), nullptr, &o);
     av_dict_free(&o);
@@ -212,9 +227,27 @@ void Player::session(bool& got) {
         else fail = averr(r);
         goto out;
     }
-    if ((r = avformat_find_stream_info(fmt, nullptr)) < 0) {
-        fail = timed_out_ ? trs("no answer from camera") : averr(r);
-        goto out;
+    {
+        // The SDP already carries codec ids, H.264/H.265 parameter sets (-> extradata) and G.711 audio
+        // parameters. Probing is only needed when that is missing; the decoder copes with size 0 until
+        // the first frame.
+        bool sdp_ok = false;
+        for (unsigned i = 0; i < fmt->nb_streams; i++) {
+            const AVCodecParameters* cp = fmt->streams[i]->codecpar;
+            if (cp->codec_type == AVMEDIA_TYPE_VIDEO && cp->extradata_size > 0 &&
+                (cp->codec_id == AV_CODEC_ID_H264 || cp->codec_id == AV_CODEC_ID_HEVC))
+                sdp_ok = true;
+        }
+        if (!sdp_ok) {
+            fmt->probesize = 500000;
+            fmt->max_analyze_duration = 500000;
+            if ((r = avformat_find_stream_info(fmt, nullptr)) < 0) {
+                fail = timed_out_ ? trs("no answer from camera") : averr(r);
+                goto out;
+            }
+        }
+        t_info = av_gettime_relative();
+        logf("stream: open %d ms, %s", (int)((t_info - t_open) / 1000), sdp_ok ? "SDP parameters" : "probed");
     }
     {
         const AVCodec* vc = nullptr;
@@ -225,17 +258,18 @@ void Player::session(bool& got) {
         }
         vdec = avcodec_alloc_context3(vc);
         avcodec_parameters_to_context(vdec, fmt->streams[vi]->codecpar);
-        if (set_.decoder_threads <= 1) {
-            vdec->thread_count = 1;
-            vdec->flags |= AV_CODEC_FLAG_LOW_DELAY;
-        } else {
-            vdec->thread_count = set_.decoder_threads;
-            vdec->thread_type = FF_THREAD_FRAME | FF_THREAD_SLICE;
-        }
+        // slice threading adds no frame delay (frame threading adds threads-1 frames)
+        vdec->flags |= AV_CODEC_FLAG_LOW_DELAY;
+        vdec->thread_count = std::max(1, set_.decoder_threads);
+        vdec->thread_type = FF_THREAD_SLICE;
         vdec->flags2 |= AV_CODEC_FLAG2_FAST;
         if ((r = avcodec_open2(vdec, vc, nullptr)) < 0) {
             fail = tr("video decoder: ") + averr(r);
             goto out;
+        }
+        {
+            std::lock_guard<std::mutex> lk(mx_);
+            stats_.codec = vc->id == AV_CODEC_ID_HEVC ? "H.265" : "H.264";
         }
 
         const AVCodec* ac = nullptr;
@@ -258,7 +292,7 @@ void Player::session(bool& got) {
             want.freq = adec->sample_rate;
             want.format = AUDIO_S16SYS;
             want.channels = (Uint8)std::min(adec->ch_layout.nb_channels, 2);
-            want.samples = 512;
+            want.samples = adec->sample_rate <= 16000 ? 256 : 512;  // ~32 ms device buffer
             adev = SDL_OpenAudioDevice(nullptr, 0, &want, &have, 0);
             if (adev) SDL_PauseAudioDevice(adev, muted_ ? 1 : 0);
             else logf("audio: %s", SDL_GetError());
@@ -272,7 +306,7 @@ void Player::session(bool& got) {
 
     while (!quit_ && !reconnect_req_) {
         // recording control (start/stop requested by the UI)
-        if (rec_want_ && !rec_) rec_open(fmt, vi, ai);
+        if (rec_want_ && !rec_ && got) rec_open(fmt, vi, ai);  // after the first frame: size is known
         else if (!rec_want_ && rec_) rec_close();
 
         r = av_read_frame(fmt, pkt);
@@ -282,14 +316,36 @@ void Player::session(bool& got) {
             break;
         }
         last_io_ = av_gettime_relative();
+        if (!first_pkt) {
+            first_pkt = true;
+            logf("stream: first packet %d ms after open", (int)((last_io_ - t_open) / 1000));
+        }
+        if (!sec_t0) sec_t0 = last_io_;
+        sec_bytes += pkt->size;
         if (rec_) rec_write(fmt, pkt, vi, ai);
 
         if (pkt->stream_index == vi) {
             if (avcodec_send_packet(vdec, pkt) >= 0) {
                 while (avcodec_receive_frame(vdec, fr) >= 0) {
+                    sec_frames++;
                     if (!got) {
                         got = true;
                         live_ = true;
+                        int ms = (int)((av_gettime_relative() - t_open) / 1000);
+                        logf("stream: first frame %d ms after open (info %d ms)", ms,
+                             (int)((t_info - t_open) / 1000));
+                        {
+                            std::lock_guard<std::mutex> lk(mx_);
+                            stats_.connect_ms = ms;
+                            stats_.width = fr->width;
+                            stats_.height = fr->height;
+                        }
+                        // the muxer needs the size, which the SDP does not give
+                        AVCodecParameters* cp = fmt->streams[vi]->codecpar;
+                        if (cp->width <= 0 || cp->height <= 0) {
+                            cp->width = fr->width;
+                            cp->height = fr->height;
+                        }
                         set_status(cam_.name + " · " + label + " · " + std::to_string(fr->width) + "x" +
                                    std::to_string(fr->height));
                     }
@@ -304,8 +360,8 @@ void Player::session(bool& got) {
                     if (!m) {
                         int ch = std::min(fr->ch_layout.nb_channels, 2);
                         Uint32 bytes_per_sec = (Uint32)(adec->sample_rate * ch * 2);
-                        // keep audio latency low: drop the queue if it grows beyond 300 ms
-                        if (SDL_GetQueuedAudioSize(adev) > bytes_per_sec * 3 / 10) SDL_ClearQueuedAudio(adev);
+                        // keep audio in sync with the video: drop the queue beyond 250 ms
+                        if (SDL_GetQueuedAudioSize(adev) > bytes_per_sec / 4) SDL_ClearQueuedAudio(adev);
                         if (fr->format == AV_SAMPLE_FMT_S16) {
                             SDL_QueueAudio(adev, fr->data[0], (Uint32)(fr->nb_samples * ch * 2));
                         } else {  // planar -> interleaved
@@ -322,6 +378,19 @@ void Player::session(bool& got) {
             }
         }
         av_packet_unref(pkt);
+
+        if (sec_t0 && last_io_ - sec_t0 >= 1000000) {
+            double dt = (last_io_ - sec_t0) / 1e6;
+            std::lock_guard<std::mutex> lk(mx_);
+            stats_.fps = (float)(sec_frames / dt);
+            stats_.kbps = (float)(sec_bytes * 8 / 1000.0 / dt);
+            if (frame_ && frame_new_) {  // size of the latest image (rarely changes)
+                stats_.width = frame_->width;
+                stats_.height = frame_->height;
+            }
+            sec_t0 = last_io_;
+            sec_frames = sec_bytes = 0;
+        }
     }
 
 out:
@@ -332,6 +401,10 @@ out:
     avcodec_free_context(&vdec);
     avcodec_free_context(&adec);
     if (fmt) avformat_close_input(&fmt);
+    {
+        std::lock_guard<std::mutex> lk(mx_);
+        stats_.fps = stats_.kbps = 0;
+    }
     if (!fail.empty()) set_status(cam_.name + " (" + label + "): " + fail);
 }
 
@@ -402,6 +475,7 @@ void Player::rec_write(AVFormatContext* in, AVPacket* pkt, int vi, int ai) {
     int64_t off = av_rescale_q(rec_t0_, AV_TIME_BASE_Q, itb);
     AVPacket* c = av_packet_clone(pkt);
     if (!c) return;
+    if (c->pts == AV_NOPTS_VALUE) c->pts = c->dts;  // muxer wants a pts
     if (c->pts != AV_NOPTS_VALUE) c->pts -= off;
     if (c->dts != AV_NOPTS_VALUE) c->dts -= off;
     if ((c->dts != AV_NOPTS_VALUE && c->dts < 0) || (c->pts != AV_NOPTS_VALUE && c->pts < 0)) {
@@ -513,5 +587,5 @@ done:
 
 StreamStats Player::stats() {
     std::lock_guard<std::mutex> l(mx_);
-    return {};
+    return stats_;
 }

@@ -15,6 +15,14 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Check tag matches APP_VERSION
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          app=$(sed -n 's/^#define APP_VERSION "\(.*\)".*/\1/p' src/app.h)
+          tag="${GITHUB_REF_NAME#v}"
+          echo "tag=$tag APP_VERSION=$app"
+          test -n "$app" && test "$tag" = "$app" || { echo "::error::tag $GITHUB_REF_NAME does not match APP_VERSION $app in src/app.h"; exit 1; }
+
       - name: System packages
         run: |
           sudo apt-get update

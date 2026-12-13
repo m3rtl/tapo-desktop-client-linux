@@ -182,6 +182,10 @@ bool Store::load() {
             else if (k == "stall_timeout") set.stall_timeout = (float)atof(v.c_str());
             else if (k == "failover_after") set.failover_after = atoi(v.c_str());
             else if (k == "language") set.language = v;
+            else if (k == "update_check") set.update_check = truthy(v);
+            else if (k == "update_auto") set.update_auto = truthy(v);
+            else if (k == "update_last") set.update_last = atoll(v.c_str());
+            else if (k == "update_skip") set.update_skip = v;
             else if (k == "media_dir") set.media_dir = (v.rfind("~/", 0) == 0) ? home_dir() + v.substr(1) : v;
         }
     }
@@ -227,6 +231,10 @@ bool Store::save() const {
     fprintf(f, "stall_timeout = %.0f\n", set.stall_timeout);
     fprintf(f, "failover_after = %d\n", set.failover_after);
     fprintf(f, "language = %s\n", set.language.c_str());
+    fprintf(f, "update_check = %s\n", set.update_check ? "on" : "off");
+    fprintf(f, "update_auto = %s\n", set.update_auto ? "on" : "off");
+    fprintf(f, "update_last = %lld\n", set.update_last);
+    fprintf(f, "update_skip = %s\n", quote_if_needed(set.update_skip).c_str());
     fprintf(f, "media_dir = %s\n", quote_if_needed(set.media_dir).c_str());
     for (const auto& c : cams) {
         fprintf(f, "\n[camera]\n");

@@ -67,6 +67,7 @@ private:
     std::string status_;
     AVFrame* frame_ = nullptr;
     bool frame_new_ = false;
+    StreamStats stats_;  // guarded by mx_
 
     std::atomic<bool> rec_want_{false};
     std::string rec_dir_, rec_prefix_, rec_file_;  // guarded by mx_
