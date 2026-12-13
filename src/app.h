@@ -4,7 +4,7 @@
 #include <vector>
 
 #define APP_NAME "Tapo Desktop"
-#define APP_VERSION "0.2.0"
+#define APP_VERSION "0.2.1"
 #define APP_REPO "m3rtl/tapo-desktop-client-linux"  // GitHub owner/name for update checks
 
 struct Camera {

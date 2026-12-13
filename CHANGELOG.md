@@ -4,6 +4,16 @@
 
 ## Deutsch
 
+### 0.2.1
+
+**Behoben**
+
+- Fenstertitel: Umlaute und der Trennstrich werden jetzt richtig angezeigt (vorher z. B. „â“ mit Kästchen).
+- Bewegungssteuerung: Die Richtungspfeile werden beim Darüberfahren einzeln hervorgehoben und
+  bewegen die Kamera, solange man sie gedrückt hält. Der Hinweis erscheint erst verzögert neben
+  dem Steuerfeld und verdeckt die Positionen nicht mehr.
+- Symbole in der unteren Leiste neu gezeichnet: sauber zentriert, einheitliche Größe und Strichstärke.
+
 ### 0.2.0
 
 **Neu**
@@ -38,6 +48,15 @@ Kamerasuche, mehrere Kameras, Fotos und Aufnahmen, Kameraton, Vollbild, portable
 Oberfläche auf Deutsch und Englisch. Ein einzelnes statisches Programm für Linux x86-64.
 
 ## English
+
+### 0.2.1
+
+**Fixed**
+
+- Window title: umlauts and the separator dash are shown correctly (previously garbled characters).
+- Pan/tilt control: the direction arrows highlight individually on hover and move the camera while
+  held. The hint appears after a delay beside the control and no longer covers the presets.
+- Toolbar icons redrawn: properly centred, consistent size and stroke width.
 
 ### 0.2.0
 

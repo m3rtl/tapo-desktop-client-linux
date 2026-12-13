@@ -33,6 +33,8 @@ void draw_icon(ImDrawList* dl, Icon ic, ImVec2 center, float size, ImU32 col);
 void icon(Icon ic, const ImVec4& col, float size = 0);  // as a layout item, aligned with text
 
 void tooltip(const char* text);
+// like tooltip(), but anchored at pos instead of following the mouse, and after a longer rest
+void tooltip_beside(const char* text, ImVec2 pos, ImVec2 pivot);
 bool icon_button(const char* id, Icon ic, const char* tip, bool active = false, const ImVec4* tint = nullptr);
 bool primary_button(const char* label, ImVec2 size = ImVec2(0, 0));
 bool danger_button(const char* label, ImVec2 size = ImVec2(0, 0));

@@ -25,6 +25,7 @@ extern "C" {
 #include <cctype>
 #include <chrono>
 #include <climits>
+#include <clocale>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -120,6 +121,8 @@ static const Camera* cur_cam() { return (A.cur >= 0 && A.cur < (int)A.store.cams
 
 // ------------------------------------------------------------------ actions
 
+static void set_window_title(const std::string& title);
+
 static void stop_ptz_motion() {
     if (A.sent_x != 0 || A.sent_y != 0) A.ptz.move(0, 0);
     A.sent_x = A.sent_y = 0;
@@ -145,7 +148,7 @@ static void open_camera(int idx) {
     A.player->set_muted(A.muted);
     A.ptz.open(c);
     // at startup the stream is opened before the window exists
-    if (A.win) SDL_SetWindowTitle(A.win, (c.name + " – " APP_NAME).c_str());
+    if (A.win) set_window_title(c.name + " – " APP_NAME);
 }
 
 static void close_camera() {
@@ -160,7 +163,7 @@ static void close_camera() {
         A.tex = nullptr;
         A.tex_w = A.tex_h = 0;
     }
-    SDL_SetWindowTitle(A.win, APP_NAME);
+    set_window_title(APP_NAME);
 }
 
 static void remove_camera(int i) {
@@ -733,33 +736,60 @@ static void ui_ptz(float alpha) {
         ImGui::TextDisabled("%s", m.empty() ? tr("Pan/tilt not available") : m.c_str());
         ui::redraw_in(300);  // the ONVIF thread has no way to wake us
     } else {
-        // round joystick: drag (or press) in a direction, release to stop
+        // round joystick: drag the knob, or hold one of the four arrows; release to stop
         const float R = px(60), knob = px(21), reach = R - knob - px(3);
         ImVec2 p = ImGui::GetCursorScreenPos();
         ImGui::InvisibleButton("##joy", ImVec2(R * 2, R * 2));
         const bool act = ImGui::IsItemActive(), hov = ImGui::IsItemHovered();
-        ImVec2 ctr(p.x + R, p.y + R), d(0, 0);
-        if (act) {
-            d = ImVec2(io.MousePos.x - ctr.x, io.MousePos.y - ctr.y);
-            float len = std::sqrt(d.x * d.x + d.y * d.y);
-            if (len > reach) d = ImVec2(d.x * reach / len, d.y * reach / len);
+        const ImVec2 ctr(p.x + R, p.y + R), m(io.MousePos.x - ctr.x, io.MousePos.y - ctr.y);
+        const float mlen = std::sqrt(m.x * m.x + m.y * m.y);
+        static const ImVec2 dirs[4] = {{0, -1}, {1, 0}, {0, 1}, {-1, 0}};
+        // the ring around the knob is split into four arrow segments: 0 up, 1 right, 2 down, 3 left
+        const int zone = mlen <= knob + px(2) || mlen > R ? -1
+                         : std::fabs(m.x) > std::fabs(m.y) ? (m.x > 0 ? 1 : 3) : (m.y > 0 ? 2 : 0);
+        static int held = -1;           // arrow the current press started on
+        static bool hint_done = false;  // nobody needs the hint after the first use
+        if (ImGui::IsItemActivated()) held = zone;
+        if (!act) held = -1;
+        ImVec2 d(0, 0);
+        if (held >= 0) {
+            A.pad_x = dirs[held].x;
+            A.pad_y = -dirs[held].y;
+            d = ImVec2(dirs[held].x * px(7), dirs[held].y * px(7));
+        } else if (act) {
+            d = m;
+            if (mlen > reach) d = ImVec2(d.x * reach / mlen, d.y * reach / mlen);
             // three speed steps per axis keep the number of ONVIF commands small
             auto step = [&](float v) { return std::fabs(v) < 0.3f ? 0.0f : (std::fabs(v) < 0.75f ? 0.5f : 1.0f) * (v < 0 ? -1 : 1); };
             A.pad_x = step(d.x / reach);
             A.pad_y = step(-d.y / reach);
         }
+        if (act) hint_done = true;
+        const int hot = act ? held : (hov ? zone : -1);
         ImDrawList* dl = ImGui::GetWindowDrawList();
         dl->AddCircleFilled(ctr, R, ImGui::GetColorU32(ImVec4(1, 1, 1, 0.06f)), 64);
         dl->AddCircle(ctr, R, ImGui::GetColorU32(ImVec4(1, 1, 1, 0.14f)), 64, px(1));
-        const ImU32 arrow = ImGui::GetColorU32(ImVec4(1, 1, 1, 0.55f));
         const float a = R - px(11), s = px(5);
-        dl->AddTriangleFilled(ImVec2(ctr.x, ctr.y - a - s), ImVec2(ctr.x - s, ctr.y - a + s * 0.4f), ImVec2(ctr.x + s, ctr.y - a + s * 0.4f), arrow);
-        dl->AddTriangleFilled(ImVec2(ctr.x, ctr.y + a + s), ImVec2(ctr.x + s, ctr.y + a - s * 0.4f), ImVec2(ctr.x - s, ctr.y + a - s * 0.4f), arrow);
-        dl->AddTriangleFilled(ImVec2(ctr.x - a - s, ctr.y), ImVec2(ctr.x - a + s * 0.4f, ctr.y + s), ImVec2(ctr.x - a + s * 0.4f, ctr.y - s), arrow);
-        dl->AddTriangleFilled(ImVec2(ctr.x + a + s, ctr.y), ImVec2(ctr.x + a - s * 0.4f, ctr.y - s), ImVec2(ctr.x + a - s * 0.4f, ctr.y + s), arrow);
+        for (int k = 0; k < 4; k++) {
+            const ImVec2 v = dirs[k], n(-v.y, v.x);
+            const bool on = k == hot, down = on && act;
+            if (on) {
+                const float mid = (k - 1) * 1.5707963f, half = 0.7853982f - 0.07f;
+                dl->PathArcTo(ctr, R - px(3), mid - half, mid + half, 20);
+                dl->PathArcTo(ctr, knob + px(6), mid + half, mid - half, 12);
+                dl->PathFillConcave(ImGui::GetColorU32(down ? ImVec4(ui::kAccent.x, ui::kAccent.y, ui::kAccent.z, 0.30f) : ImVec4(1, 1, 1, 0.09f)));
+            }
+            const ImVec2 tip(ctr.x + v.x * (a + s), ctr.y + v.y * (a + s)), base(ctr.x + v.x * (a - s * 0.4f), ctr.y + v.y * (a - s * 0.4f));
+            dl->AddTriangleFilled(tip, ImVec2(base.x - n.x * s, base.y - n.y * s), ImVec2(base.x + n.x * s, base.y + n.y * s),
+                                  ImGui::GetColorU32(on ? ui::kAccentHover : ImVec4(1, 1, 1, 0.55f)));
+        }
+        const bool knob_hot = hov && !act && mlen <= knob + px(2);
         dl->AddCircleFilled(ImVec2(ctr.x + d.x, ctr.y + d.y), knob,
-                            ImGui::GetColorU32(act ? ui::kAccent : (hov ? ImVec4(0.36f, 0.40f, 0.46f, 1) : ImVec4(0.29f, 0.32f, 0.38f, 1))), 32);
-        ui::tooltip(tr("Drag to pan and tilt"));
+                            ImGui::GetColorU32(act && held < 0 ? ui::kAccent : (knob_hot ? ImVec4(0.38f, 0.42f, 0.49f, 1) : ImVec4(0.29f, 0.32f, 0.38f, 1))), 32);
+        // beside the panel, so that it never covers the joystick or the presets
+        if (!act && !hint_done)
+            ui::tooltip_beside(tr("Drag the knob or hold an arrow"),
+                               ImVec2(ImGui::GetWindowPos().x - px(8), ctr.y), ImVec2(1, 0.5f));
 
         auto presets = A.ptz.presets();
         if (!presets.empty()) {
@@ -1747,6 +1777,7 @@ static float detect_scale() {
 }
 
 int main(int argc, char** argv) {
+    setlocale(LC_CTYPE, "");  // Xlib needs the user's character set for window titles and text input
     A.t0 = std::chrono::steady_clock::now();
     A.argv = argv;
     std::string cfg_path, lang, unknown;
@@ -1843,6 +1874,8 @@ int main(int argc, char** argv) {
         fprintf(stderr, "cannot create renderer: %s\n", SDL_GetError());
         return 1;
     }
+    // only now: creating an OpenGL renderer replaces the X11 window
+    set_window_title(SDL_GetWindowTitle(A.win));
     SDL_RendererInfo ri;
     if (SDL_GetRendererInfo(A.ren, &ri) == 0) logf("renderer: %s", ri.name);
     const int t_window = ms_since_start();
@@ -2009,4 +2042,35 @@ int main(int argc, char** argv) {
     SDL_DestroyWindow(A.win);
     SDL_Quit();
     return 0;
+}
+
+// ------------------------------------------------------------- window title
+
+// Xlib's headers define macros such as None and Status, so they come after everything else.
+#include <SDL_syswm.h>
+#include <dlfcn.h>
+
+// SDL converts the title through the C library locale and leaves _NET_WM_NAME unset when that
+// fails (C/POSIX locale, or one that is not installed). The desktop then reads the UTF-8 bytes
+// as Latin-1. Writing the property ourselves works with every locale.
+static void set_window_title(const std::string& title) {
+    SDL_SetWindowTitle(A.win, title.c_str());
+    SDL_SysWMinfo wm;
+    SDL_VERSION(&wm.version);
+    if (!SDL_GetWindowWMInfo(A.win, &wm) || wm.subsystem != SDL_SYSWM_X11) return;
+    using InternAtom = Atom (*)(Display*, const char*, Bool);
+    using ChangeProperty = int (*)(Display*, Window, Atom, Atom, int, int, const unsigned char*, int);
+    using Flush = int (*)(Display*);
+    static void* x11 = dlopen("libX11.so.6", RTLD_LAZY);  // SDL has loaded it already
+    if (!x11) return;
+    static auto intern = (InternAtom)dlsym(x11, "XInternAtom");
+    static auto change = (ChangeProperty)dlsym(x11, "XChangeProperty");
+    static auto flush = (Flush)dlsym(x11, "XFlush");
+    if (!intern || !change || !flush) return;
+    Display* dpy = wm.info.x11.display;
+    const Atom utf8 = intern(dpy, "UTF8_STRING", False);
+    for (const char* prop : {"_NET_WM_NAME", "_NET_WM_ICON_NAME"})
+        change(dpy, wm.info.x11.window, intern(dpy, prop, False), utf8, 8, PropModeReplace,
+               (const unsigned char*)title.data(), (int)title.size());
+    flush(dpy);
 }

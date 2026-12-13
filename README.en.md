@@ -10,7 +10,7 @@ It ships as a **single file**: there is nothing to install and no dependencies. 
 practically any current 64-bit Linux desktop, for example Ubuntu 20.04+, Zorin OS 16+,
 Linux Mint 20+, Debian 11+ and Fedora 32+.
 
-Current version: **0.2.0**. See the [changelog](CHANGELOG.md) for what is new: a modern
+Current version: **0.2.1**. See the [changelog](CHANGELOG.md) for what is new: a modern
 new interface, automatic updates and a much faster start.
 
 The user interface is in German by default. Switch it under **Einstellungen > Sprache >

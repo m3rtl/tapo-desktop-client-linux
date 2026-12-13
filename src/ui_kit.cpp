@@ -58,6 +58,7 @@ void apply_theme(float ui_scale) {
     st.SeparatorTextBorderSize = 1;
     st.DisabledAlpha = 0.42f;
     st.HoverDelayShort = 0.35f;
+    st.HoverDelayNormal = 0.80f;
     st.ScaleAllSizes(scale);
 
     const ImVec4 frame(0.165f, 0.185f, 0.220f, 1), frame_hover(0.205f, 0.230f, 0.272f, 1);
@@ -147,78 +148,96 @@ void load_fonts() {
 
 // ------------------------------------------------------------------ icons
 
+// All icons live in a 20 x 20 box around the center (coordinates -10..10) and share one stroke
+// width. Every shape is a single path or fill: overlapping pieces would show seams as soon as
+// the color is translucent (disabled buttons, fading toolbar).
 void draw_icon(ImDrawList* dl, Icon ic, ImVec2 c, float s, ImU32 col) {
-    const float u = s / 20.0f, t = std::max(1.0f, 1.7f * u);
+    const float u = s / 20.0f, t = std::max(1.0f, 1.7f * u), pi = 3.14159265f;
     auto P = [&](float x, float y) { return ImVec2(c.x + x * u, c.y + y * u); };
     auto line = [&](float x1, float y1, float x2, float y2, float th) { dl->AddLine(P(x1, y1), P(x2, y2), col, th); };
     auto poly = [&](std::initializer_list<ImVec2> pts, bool closed = false) {
         dl->AddPolyline(pts.begin(), (int)pts.size(), col, closed ? ImDrawFlags_Closed : 0, t);
     };
+    auto fill = [&](std::initializer_list<ImVec2> pts) { dl->AddConcavePolyFilled(pts.begin(), (int)pts.size(), col); };
+    auto dot = [&](float x, float y, float r) { dl->AddCircleFilled(P(x, y), r * u, col, 12); };
     switch (ic) {
         case Icon::Play: dl->AddTriangleFilled(P(-5, -7), P(-5, 7), P(7.5f, 0), col); break;
         case Icon::Record: dl->AddCircleFilled(c, 6.5f * u, col, 24); break;
         case Icon::Stop: dl->AddRectFilled(P(-6, -6), P(6, 6), col, 2 * u); break;
-        case Icon::Photo:
-            dl->AddRect(P(-8.5f, -5), P(8.5f, 7.5f), col, 2.5f * u, 0, t);
-            dl->AddRectFilled(P(-3.5f, -8), P(3.5f, -5), col, 1.2f * u, ImDrawFlags_RoundCornersTop);
-            dl->AddCircle(P(0, 1.2f), 3.3f * u, col, 20, t);
+        case Icon::Photo:  // body and viewfinder bump as one outline
+            dl->PathArcTo(P(-6.5f, -2.6f), 2 * u, pi, pi * 1.5f, 6);
+            dl->PathLineTo(P(-4.2f, -4.6f));
+            dl->PathLineTo(P(-2.7f, -7.4f));
+            dl->PathLineTo(P(2.7f, -7.4f));
+            dl->PathLineTo(P(4.2f, -4.6f));
+            dl->PathArcTo(P(6.5f, -2.6f), 2 * u, pi * 1.5f, pi * 2, 6);
+            dl->PathArcTo(P(6.5f, 5.2f), 2 * u, 0, pi * 0.5f, 6);
+            dl->PathArcTo(P(-6.5f, 5.2f), 2 * u, pi * 0.5f, pi, 6);
+            dl->PathStroke(col, ImDrawFlags_Closed, t);
+            dl->AddCircle(P(0, 1.3f), 3.1f * u, col, 20, t);
             break;
         case Icon::Speaker:
         case Icon::SpeakerOff:
-            dl->AddRectFilled(P(-8.5f, -2.8f), P(-4.5f, 2.8f), col, 0.8f * u);
-            dl->AddQuadFilled(P(-5.5f, -2.8f), P(-0.5f, -7.5f), P(-0.5f, 7.5f), P(-5.5f, 2.8f), col);
+            fill({P(-8.6f, -2.9f), P(-5.2f, -2.9f), P(-0.6f, -7), P(-0.6f, 7), P(-5.2f, 2.9f), P(-8.6f, 2.9f)});
             if (ic == Icon::Speaker) {
-                dl->PathArcTo(P(1, 0), 3.6f * u, -0.95f, 0.95f, 10);
+                dl->PathArcTo(P(1.4f, 0), 3.4f * u, -0.9f, 0.9f, 10);
                 dl->PathStroke(col, 0, t);
-                dl->PathArcTo(P(1, 0), 7.2f * u, -0.85f, 0.85f, 14);
+                dl->PathArcTo(P(1.4f, 0), 7.0f * u, -0.9f, 0.9f, 16);
                 dl->PathStroke(col, 0, t);
             } else {
-                line(3, -3.2f, 9, 3.2f, t);
-                line(9, -3.2f, 3, 3.2f, t);
+                line(2.9f, -3.2f, 9.3f, 3.2f, t);
+                line(9.3f, -3.2f, 2.9f, 3.2f, t);
             }
             break;
-        case Icon::Gear:
-            dl->AddCircle(c, 4.7f * u, col, 24, 2.7f * u);
-            for (int i = 0; i < 8; i++) {
-                float a = i * 0.7853982f + 0.3926991f, cx = cosf(a), sy = sinf(a);
-                line(cx * 5.6f, sy * 5.6f, cx * 8.6f, sy * 8.6f, 3.0f * u);
+        case Icon::Gear: {  // outline of a six-toothed wheel
+            const float ro = 8.7f * u, ri = 6.3f * u;
+            for (int i = 0; i < 6; i++) {
+                const float a = i * pi / 3 - pi / 2;
+                for (float o : {-0.33f, -0.21f, 0.21f, 0.33f}) {
+                    const float r = std::fabs(o) > 0.3f ? ri : ro;
+                    dl->PathLineTo(ImVec2(c.x + cosf(a + o) * r, c.y + sinf(a + o) * r));
+                }
             }
+            dl->PathStroke(col, ImDrawFlags_Closed, t);
+            dl->AddCircle(c, 2.7f * u, col, 16, t);
             break;
+        }
         case Icon::Fullscreen:
-            poly({P(-8, -3), P(-8, -8), P(-3, -8)});
-            poly({P(3, -8), P(8, -8), P(8, -3)});
-            poly({P(8, 3), P(8, 8), P(3, 8)});
-            poly({P(-3, 8), P(-8, 8), P(-8, 3)});
+            poly({P(-7.5f, -2.8f), P(-7.5f, -7.5f), P(-2.8f, -7.5f)});
+            poly({P(2.8f, -7.5f), P(7.5f, -7.5f), P(7.5f, -2.8f)});
+            poly({P(7.5f, 2.8f), P(7.5f, 7.5f), P(2.8f, 7.5f)});
+            poly({P(-2.8f, 7.5f), P(-7.5f, 7.5f), P(-7.5f, 2.8f)});
             break;
         case Icon::Windowed:
-            poly({P(-8, -3), P(-3, -3), P(-3, -8)});
-            poly({P(3, -8), P(3, -3), P(8, -3)});
-            poly({P(8, 3), P(3, 3), P(3, 8)});
-            poly({P(-3, 8), P(-3, 3), P(-8, 3)});
+            poly({P(-7.5f, -2.8f), P(-2.8f, -2.8f), P(-2.8f, -7.5f)});
+            poly({P(2.8f, -7.5f), P(2.8f, -2.8f), P(7.5f, -2.8f)});
+            poly({P(7.5f, 2.8f), P(2.8f, 2.8f), P(2.8f, 7.5f)});
+            poly({P(-2.8f, 7.5f), P(-2.8f, 2.8f), P(-7.5f, 2.8f)});
             break;
         case Icon::Videocam:
-            dl->AddRect(P(-9, -5.5f), P(3, 5.5f), col, 2.2f * u, 0, t);
-            dl->AddQuadFilled(P(4.5f, -1.2f), P(9, -4.8f), P(9, 4.8f), P(4.5f, 1.2f), col);
+            dl->AddRect(P(-8.6f, -5.5f), P(3, 5.5f), col, 2.2f * u, 0, t);
+            dl->AddQuadFilled(P(4.8f, -1.3f), P(9.4f, -4.8f), P(9.4f, 4.8f), P(4.8f, 1.3f), col);
             break;
         case Icon::Move:
             dl->AddTriangleFilled(P(0, -9), P(-3.4f, -5), P(3.4f, -5), col);
             dl->AddTriangleFilled(P(0, 9), P(3.4f, 5), P(-3.4f, 5), col);
             dl->AddTriangleFilled(P(-9, 0), P(-5, 3.4f), P(-5, -3.4f), col);
             dl->AddTriangleFilled(P(9, 0), P(5, -3.4f), P(5, 3.4f), col);
-            dl->AddCircleFilled(c, 2.1f * u, col, 12);
+            dot(0, 0, 2.1f);
             break;
         case Icon::Info:
             dl->AddCircle(c, 8 * u, col, 28, t);
-            dl->AddCircleFilled(P(0, -3.8f), 1.25f * u, col, 10);
-            line(0, -0.8f, 0, 4.6f, t * 1.15f);
+            dot(0, -3.7f, 1.2f);
+            line(0, -0.9f, 0, 4.9f, t * 1.2f);
             break;
-        case Icon::Help: {
+        case Icon::Help:  // drawn, because a font glyph cannot be centered exactly
             dl->AddCircle(c, 8 * u, col, 28, t);
-            float fs = 12.5f * u;
-            ImVec2 ts = font_bold->CalcTextSizeA(fs, FLT_MAX, 0, "?");
-            dl->AddText(font_bold, fs, ImVec2(c.x - ts.x * 0.5f, c.y - ts.y * 0.5f), col, "?");
+            dl->PathArcTo(P(0, -2.2f), 2.6f * u, pi * 1.02f, pi * 2.3f, 14);
+            dl->PathLineTo(P(0, 0.7f));
+            dl->PathLineTo(P(0, 1.7f));
+            dl->PathStroke(col, 0, t);
+            dot(0, 4.4f, 1.2f);
             break;
-        }
         case Icon::Search:
             dl->AddCircle(P(-2, -2), 5.2f * u, col, 24, t);
             line(2, 2, 8, 8, t * 1.3f);
@@ -231,7 +250,7 @@ void draw_icon(ImDrawList* dl, Icon ic, ImVec2 c, float s, ImU32 col) {
         case Icon::Warning:
             poly({P(0, -8), P(-9, 7.5f), P(9, 7.5f)}, true);
             line(0, -2.8f, 0, 2.2f, t);
-            dl->AddCircleFilled(P(0, 4.9f), 1.1f * u, col, 8);
+            dot(0, 4.9f, 1.1f);
             break;
         case Icon::Error:
             dl->AddCircle(c, 8 * u, col, 28, t);
@@ -272,12 +291,13 @@ void icon(Icon ic, const ImVec4& col, float size) {
 
 // ---------------------------------------------------------------- widgets
 
-void tooltip(const char* text) {
+static void tooltip_impl(const char* text, ImGuiHoveredFlags delay, const ImVec2* pos, ImVec2 pivot) {
     if (!text || !*text) return;
-    if (ImGui::IsItemHovered(ImGuiHoveredFlags_DelayShort | ImGuiHoveredFlags_AllowWhenDisabled)) {
+    if (ImGui::IsItemHovered(delay | ImGuiHoveredFlags_AllowWhenDisabled)) {
+        if (pos) ImGui::SetNextWindowPos(*pos, ImGuiCond_Always, pivot);
         ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(px(10), px(7)));
         if (ImGui::BeginTooltip()) {
-            ImGui::PushTextWrapPos(px(340));
+            ImGui::PushTextWrapPos(px(pos ? 230 : 340));
             ImGui::TextUnformatted(text);
             ImGui::PopTextWrapPos();
             ImGui::EndTooltip();
@@ -286,6 +306,12 @@ void tooltip(const char* text) {
     } else if (ImGui::IsItemHovered(ImGuiHoveredFlags_AllowWhenDisabled)) {
         redraw_in(60);  // the hover delay only advances while frames are drawn
     }
+}
+
+void tooltip(const char* text) { tooltip_impl(text, ImGuiHoveredFlags_DelayShort, nullptr, ImVec2(0, 0)); }
+
+void tooltip_beside(const char* text, ImVec2 pos, ImVec2 pivot) {
+    tooltip_impl(text, ImGuiHoveredFlags_DelayNormal | ImGuiHoveredFlags_NoSharedDelay, &pos, pivot);
 }
 
 bool icon_button(const char* id, Icon ic, const char* tip, bool active, const ImVec4* tint) {

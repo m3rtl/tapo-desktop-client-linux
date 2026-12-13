@@ -147,7 +147,7 @@ const Table kGerman = {
     {"Connected in", "Verbunden nach"},
     {"No picture", "Kein Bild"},
     {"Try again", "Erneut versuchen"},
-    {"Drag to pan and tilt", "Ziehen zum Schwenken und Neigen"},
+    {"Drag the knob or hold an arrow", "Knopf ziehen oder Pfeil gedrückt halten"},
 
     // welcome screen
     {"Welcome to Tapo Desktop", "Willkommen bei Tapo Desktop"},

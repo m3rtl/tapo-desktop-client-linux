@@ -10,7 +10,7 @@ Das Programm ist **eine einzige Datei**: Es muss nichts installiert werden, und 
 Abhängigkeiten. Es läuft auf praktisch jedem aktuellen 64-Bit-Linux-Desktop, zum Beispiel
 Ubuntu 20.04+, Zorin OS 16+, Linux Mint 20+, Debian 11+ und Fedora 32+.
 
-Aktuelle Version: **0.2.0**. Was neu ist, steht im [Änderungsprotokoll](CHANGELOG.md): eine
+Aktuelle Version: **0.2.1**. Was neu ist, steht im [Änderungsprotokoll](CHANGELOG.md): eine
 neue, moderne Oberfläche, automatische Updates und ein deutlich schnellerer Start.
 
 ## Schritt für Schritt: So kommst du zum Kamerabild
