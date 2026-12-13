@@ -510,3 +510,8 @@ done:
     avcodec_free_context(&enc);
     return ok;
 }
+
+StreamStats Player::stats() {
+    std::lock_guard<std::mutex> l(mx_);
+    return {};
+}

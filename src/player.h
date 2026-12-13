@@ -12,6 +12,14 @@ struct AVFrame;
 struct AVFormatContext;
 struct AVPacket;
 
+struct StreamStats {
+    int width = 0, height = 0;
+    float fps = 0;           // decoded frames per second (smoothed)
+    float kbps = 0;          // received video+audio bitrate (smoothed)
+    std::string codec;       // "H.264", "H.265"
+    int connect_ms = 0;      // time from open to the first decoded frame of this session
+};
+
 class Player {
 public:
     explicit Player(uint32_t wake_event) : wake_event_(wake_event) {}
@@ -27,6 +35,7 @@ public:
     bool muted() const { return muted_; }
     bool live() const { return live_; }
     std::string status();
+    StreamStats stats();
 
     // newest decoded frame (caller owns it, free with av_frame_free) or nullptr
     AVFrame* fetch_frame();

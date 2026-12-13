@@ -4,7 +4,8 @@
 #include <vector>
 
 #define APP_NAME "Tapo Desktop"
-#define APP_VERSION "0.1.0"
+#define APP_VERSION "0.2.0"
+#define APP_REPO "m3rtl/tapo-desktop-client-linux"  // GitHub owner/name for update checks
 
 struct Camera {
     std::string name;
@@ -30,6 +31,10 @@ struct Settings {
     int failover_after = 2;       // failed attempts before switching HD <-> SD
     std::string media_dir;        // snapshots + recordings
     std::string language = "de";  // de | en
+    bool update_check = true;     // look for a new release at startup (at most once a day)
+    bool update_auto = true;      // download and install new releases without asking
+    long long update_last = 0;    // unix time of the last automatic check
+    std::string update_skip;      // version the user chose to skip
 };
 
 struct Store {
