@@ -10,6 +10,9 @@ It ships as a **single file**: there is nothing to install and no dependencies. 
 practically any current 64-bit Linux desktop, for example Ubuntu 20.04+, Zorin OS 16+,
 Linux Mint 20+, Debian 11+ and Fedora 32+.
 
+Current version: **0.2.0**. See the [changelog](CHANGELOG.md) for what is new: a modern
+new interface, automatic updates and a much faster start.
+
 The user interface is in German by default. Switch it under **Einstellungen > Sprache >
 English**, or start the program with `--lang en`.
 
@@ -68,11 +71,14 @@ Next time there is nothing to enter, because the program remembers your cameras.
 - **Move the camera:** hold the **arrow keys** or use the pad in the bottom right corner.
   Hold **Shift** to move faster.
 - **Fullscreen:** double-click the picture or press **F**. **Esc** brings you back.
-- **Snapshot:** press **P**.
+- **Snapshot:** press **P** or use the snapshot button in the toolbar.
 - **Recording:** press **V**. Snapshots and videos are saved in `Videos/Tapo Desktop` in
   your home folder.
 - **Sound:** press **M**.
-- If the toolbar at the top is hidden, move the mouse briefly and it comes back.
+- **Stream info:** press **I** to show or hide technical details about the running stream.
+- **Settings:** press **F2** or use the gear icon in the toolbar.
+- The floating toolbar at the bottom of the picture fades out after a few seconds. Move the
+  mouse briefly and it comes back.
 - **F1** shows all keyboard shortcuts.
 
 ### Optional: add it to your application menu
@@ -98,6 +104,22 @@ command again.
 Tip: Set up your router so that the camera always gets the same IP address. Depending on
 the router, this is called "DHCP reservation" or "always assign the same IP address".
 
+## Automatic updates
+
+The program checks GitHub **at most once a day** for a new version. If there is one, it
+downloads the file, verifies it against its checksum (SHA-256, from the release's
+`SHA256SUMS` file) and replaces itself. After that, one click on **"Restart now"** is all it
+takes to use the new version.
+
+- **Turn it off:** under **Settings > Updates** (the startup check and the automatic
+  installation can be switched off separately) or with the `--no-update` option.
+- **Requirement:** `curl` or `wget` must be installed. The program has no encryption for
+  internet connections of its own and calls one of these tools.
+- **The folder must be writable:** replacing the file only works if you may write to the
+  folder that contains the program. If not, the program shows a note with a link to the
+  [releases page](https://github.com/m3rtl/tapo-desktop-client-linux/releases), and you
+  download the new file by hand.
+
 ## Features
 
 - **Live view over RTSP** with minimal buffering. Decoding is done on the CPU with FFmpeg,
@@ -115,6 +137,13 @@ the router, this is called "DHCP reservation" or "always assign the same IP addr
 - Camera audio (G.711) with mute.
 - Fullscreen, auto-hiding controls, and a portable mode for USB sticks.
 - User interface in **German** (default) and **English**.
+- **Modern interface** (new in 0.2.0): dark theme, floating toolbar at the bottom of the
+  picture, a welcome screen while no camera is set up, settings in categories (General, Video &
+  stream, Control, Updates, About) and camera dialogs that check your input as you type.
+- **Stream info** (key **I**) shows details about the running stream.
+- **Automatic updates** from GitHub, see above.
+- **Faster start:** codec data is taken straight from the camera's announcement instead of
+  probing the stream. Also lower latency, less CPU use when idle and calmer reconnecting.
 
 ## Keyboard shortcuts
 
@@ -127,11 +156,17 @@ the router, this is called "DHCP reservation" or "always assign the same IP addr
 | M | sound on / off |
 | P | snapshot |
 | V | start / stop recording |
+| I | stream info on / off |
 | F / F11 / double-click | fullscreen |
 | PgUp / PgDn | previous / next camera |
 | R | reconnect |
+| C | manage cameras |
+| F2 | settings |
 | F1 | help |
-| Q | quit |
+| Esc | close dialog / leave fullscreen |
+| Q / Ctrl+Q | quit |
+
+While a dialog is open, most keys are inactive; only Esc, F1, F11 and Ctrl+Q still work.
 
 ## Command line
 
@@ -141,8 +176,10 @@ the router, this is called "DHCP reservation" or "always assign the same IP addr
 --camera N         start with camera N (1 = first)
 --fullscreen       start in fullscreen
 --lang de|en       user interface language (default: German)
+--no-update        do not look for a new version at startup
 --install-desktop  add a menu entry for the current user
 --verbose          print FFmpeg diagnostics
+--version, --help  show the version or the help
 ```
 
 ## Where data is stored
@@ -154,8 +191,9 @@ the router, this is called "DHCP reservation" or "always assign the same IP addr
 | Snapshots and recordings | `~/Videos/Tapo Desktop/` (configurable) |
 
 Camera passwords are stored **in plain text** in that file, readable only by your user. The
-app never connects to anything except the cameras you add. There is no cloud, telemetry
-or update check.
+app never connects to anything except the cameras you add. There is no cloud and no telemetry. The
+only other connection is the update check at GitHub (at most once a day; turn it off under
+**Settings > Updates** or with `--no-update`).
 
 **Portable mode**, for example for a USB stick or a second computer: put the executable and
 a `tapo-desktop.ini` in the same folder. The program then reads and saves its settings

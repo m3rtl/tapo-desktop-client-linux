@@ -1,0 +1,73 @@
+# Änderungsprotokoll / Changelog
+
+**Deutsch** · [English](#english)
+
+## Deutsch
+
+### 0.2.0
+
+**Neu**
+
+- Neue, moderne Oberfläche: dunkles Design, schwebende Leiste am unteren Bildrand,
+  Willkommensbildschirm, Einstellungen in Kategorien (Allgemein, Video & Stream, Steuerung,
+  Updates, Über) und überarbeitete Kamera-Dialoge, die die Eingaben prüfen.
+- Stream-Infos mit der Taste **I**. Neue Tastenkürzel: **C** (Kameras), **F2** (Einstellungen).
+- Automatische Updates: Das Programm prüft höchstens einmal am Tag bei GitHub, lädt die neue
+  Version, prüft sie per SHA-256 und ersetzt sich selbst. Ein Klick auf „Jetzt neu starten“
+  genügt. Abschaltbar unter Einstellungen → Updates oder mit `--no-update`. Braucht `curl`
+  oder `wget`. Funktioniert nur, wenn der Ordner des Programms beschreibbar ist, sonst
+  erscheint ein Hinweis mit Link zur Release-Seite.
+
+**Schneller**
+
+- Deutlich schnellerer Start des Programms und des Streams: Die Codec-Daten kommen direkt
+  aus der Ankündigung der Kamera statt aus einem Abtasten des Streams.
+- Niedrigere Latenz, weniger CPU-Last im Leerlauf, ruhigeres Wiederverbinden.
+
+**Geändert**
+
+- Bei geöffnetem Dialog wirken die Tastenkürzel des Livebilds nicht mehr (nur Esc, F1, F11
+  und Strg+Q).
+- Die README-Aussage „keine Update-Abfrage“ gilt nicht mehr: Die Update-Prüfung ist die
+  einzige zusätzliche Verbindung und lässt sich abschalten.
+
+### 0.1.0
+
+Erste Veröffentlichung: Livebild über RTSP, Schwenken und Neigen über ONVIF, automatische
+Kamerasuche, mehrere Kameras, Fotos und Aufnahmen, Kameraton, Vollbild, portabler Modus,
+Oberfläche auf Deutsch und Englisch. Ein einzelnes statisches Programm für Linux x86-64.
+
+## English
+
+### 0.2.0
+
+**New**
+
+- New, modern interface: dark theme, floating toolbar at the bottom of the picture, welcome
+  screen, settings in categories (General, Video & stream, Control, Updates, About) and
+  reworked camera dialogs that check your input.
+- Stream info with the **I** key. New shortcuts: **C** (cameras), **F2** (settings).
+- Automatic updates: the program checks GitHub at most once a day, downloads the new
+  version, verifies it with SHA-256 and replaces itself. One click on "Restart now" is
+  enough. Can be turned off under Settings > Updates or with `--no-update`. Needs `curl` or
+  `wget`. Only works if the program's folder is writable; otherwise a note with a link to
+  the releases page appears.
+
+**Faster**
+
+- Much faster start of the program and of the stream: codec data is taken straight from the
+  camera's announcement instead of probing the stream.
+- Lower latency, less CPU use when idle, calmer reconnecting.
+
+**Changed**
+
+- While a dialog is open, the live-view shortcuts are inactive (only Esc, F1, F11 and
+  Ctrl+Q still work).
+- The README no longer says "no update check": the update check is the only additional
+  connection and can be turned off.
+
+### 0.1.0
+
+First release: live view over RTSP, pan and tilt over ONVIF, automatic camera discovery,
+multiple cameras, snapshots and recordings, camera audio, fullscreen, portable mode, user
+interface in German and English. A single static program for Linux x86-64.

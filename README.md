@@ -10,6 +10,9 @@ Das Programm ist **eine einzige Datei**: Es muss nichts installiert werden, und 
 Abhängigkeiten. Es läuft auf praktisch jedem aktuellen 64-Bit-Linux-Desktop, zum Beispiel
 Ubuntu 20.04+, Zorin OS 16+, Linux Mint 20+, Debian 11+ und Fedora 32+.
 
+Aktuelle Version: **0.2.0**. Was neu ist, steht im [Änderungsprotokoll](CHANGELOG.md): eine
+neue, moderne Oberfläche, automatische Updates und ein deutlich schnellerer Start.
+
 ## Schritt für Schritt: So kommst du zum Kamerabild
 
 Du brauchst nur dein Handy mit der Tapo-App und deinen Linux-Computer. Beide müssen im
@@ -69,11 +72,14 @@ Kameras.
 - **Kamera bewegen:** Halte die **Pfeiltasten** gedrückt oder benutze das Steuerkreuz unten
   rechts im Bild. Mit gedrückter **Umschalttaste** geht es schneller.
 - **Vollbild:** Doppelklick ins Bild oder Taste **F**. Mit **Esc** geht es zurück.
-- **Foto:** Taste **P** oder Knopf „Foto“.
+- **Foto:** Taste **P** oder Knopf „Foto“ in der Leiste.
 - **Aufnahme:** Taste **V** oder Knopf „Aufnahme“. Fotos und Videos landen in
   `Videos/Tapo Desktop` in deinem persönlichen Ordner.
 - **Ton:** Taste **M**.
-- Wird die Leiste oben ausgeblendet, bewege kurz die Maus, dann erscheint sie wieder.
+- **Stream-Infos:** Taste **I** blendet technische Details zum laufenden Stream ein und aus.
+- **Einstellungen:** Taste **F2** oder das Zahnrad in der Leiste.
+- Die schwebende Leiste am unteren Bildrand blendet sich nach ein paar Sekunden aus. Bewege
+  kurz die Maus, dann erscheint sie wieder.
 - **F1** zeigt alle Tastenkürzel.
 
 ### Optional: Ins Startmenü aufnehmen
@@ -101,6 +107,22 @@ Tipp: Stelle im Router ein, dass die Kamera immer dieselbe IP-Adresse bekommt. D
 Einstellung heißt je nach Router „DHCP-Reservierung“ oder „immer die gleiche IP-Adresse
 zuweisen“.
 
+## Automatische Updates
+
+Das Programm prüft **höchstens einmal am Tag** bei GitHub, ob es eine neue Version gibt. Ist
+eine da, lädt es die Datei herunter, prüft sie anhand der Prüfsumme (SHA-256, aus der Datei
+`SHA256SUMS` der Release) und ersetzt sich selbst. Danach genügt ein Klick auf
+**„Jetzt neu starten“**, um die neue Version zu benutzen.
+
+- **Abschalten:** unter **Einstellungen → Updates** (Prüfung beim Start und automatische
+  Installation lassen sich getrennt ausschalten) oder mit der Option `--no-update`.
+- **Voraussetzung:** `curl` oder `wget` muss installiert sein. Das Programm selbst hat keine
+  eigene Verschlüsselung für Internetverbindungen und ruft eines dieser Programme auf.
+- **Ordner muss beschreibbar sein:** Das Ersetzen klappt nur, wenn du in den Ordner schreiben
+  darfst, in dem die Programmdatei liegt. Ist das nicht der Fall, zeigt das Programm einen
+  Hinweis mit einem Link zur [Release-Seite](https://github.com/m3rtl/tapo-desktop-client-linux/releases),
+  und du lädst die neue Datei von Hand herunter.
+
 ## Funktionen
 
 - **Livebild über RTSP** mit minimaler Pufferung. Die CPU dekodiert mit FFmpeg, die GPU
@@ -119,6 +141,15 @@ zuweisen“.
 - Kameraton (G.711), stummschaltbar.
 - Vollbild, automatisch ausblendende Bedienelemente und ein portabler Modus für USB-Sticks.
 - Oberfläche auf **Deutsch** (Standard) und **Englisch**.
+- **Moderne Oberfläche** (neu in 0.2.0): dunkles Design, schwebende Leiste am unteren
+  Bildrand, Willkommensbildschirm, solange keine Kamera eingerichtet ist, Einstellungen in Kategorien
+  (Allgemein, Video & Stream, Steuerung, Updates, Über) und Kamera-Dialoge, die deine
+  Eingaben direkt prüfen.
+- **Stream-Infos** (Taste **I**) zeigen Details zum laufenden Stream.
+- **Automatische Updates** von GitHub, siehe oben.
+- **Schneller Start:** Die Codec-Daten kommen direkt aus der Ankündigung der Kamera statt
+  aus einem Abtasten des Streams. Dazu kommen niedrigere Latenz, weniger CPU-Last im
+  Leerlauf und ruhigeres Wiederverbinden.
 
 ## Tastenkürzel
 
@@ -131,11 +162,17 @@ zuweisen“.
 | M | Ton an / aus |
 | P | Foto |
 | V | Aufnahme starten / beenden |
+| I | Stream-Infos ein / aus |
 | F / F11 / Doppelklick | Vollbild |
 | Bild↑ / Bild↓ | vorherige / nächste Kamera |
 | R | neu verbinden |
+| C | Kameras verwalten |
+| F2 | Einstellungen |
 | F1 | Hilfe |
-| Q | beenden |
+| Esc | Dialog schließen / Vollbild verlassen |
+| Q / Strg+Q | beenden |
+
+Bei geöffnetem Dialog wirken die meisten Tasten nicht, nur Esc, F1, F11 und Strg+Q.
 
 ## Kommandozeile
 
@@ -145,8 +182,10 @@ zuweisen“.
 --camera N         mit Kamera N starten (1 = erste)
 --fullscreen       im Vollbild starten
 --lang de|en       Sprache der Oberfläche (Standard: Deutsch)
+--no-update        beim Start nicht nach einer neuen Version suchen
 --install-desktop  Menüeintrag für den aktuellen Benutzer anlegen
 --verbose          FFmpeg-Diagnose ausgeben
+--version, --help  Version bzw. Hilfe anzeigen
 ```
 
 ## Wo werden Daten gespeichert?
@@ -159,7 +198,9 @@ zuweisen“.
 
 Die Kamera-Passwörter stehen **im Klartext** in dieser Datei, lesbar nur für deinen
 Benutzer. Das Programm verbindet sich ausschließlich mit den Kameras, die du hinzufügst.
-Es gibt keine Cloud, keine Telemetrie und keine Update-Abfrage.
+Es gibt keine Cloud und keine Telemetrie. Die einzige weitere Verbindung ist die
+Update-Prüfung bei GitHub (höchstens einmal am Tag, abschaltbar unter **Einstellungen →
+Updates** oder mit `--no-update`).
 
 **Portabler Modus**, zum Beispiel für einen USB-Stick oder einen zweiten Rechner: Lege die
 Programmdatei und eine `tapo-desktop.ini` in denselben Ordner. Dann liest und speichert das
