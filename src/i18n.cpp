@@ -279,6 +279,19 @@ const Table kGerman = {
     {"settings", "Einstellungen"},
     {"this help", "diese Hilfe"},
 
+    // zoom and magnifier (0.3.0)
+    {"Zoom", "Zoom"},
+    {"Mouse wheel", "Mausrad"},
+    {"zoom in / out at the mouse pointer", "an der Mausposition hinein- / herauszoomen"},
+    {"zoom in / out / show the whole picture", "hineinzoomen / herauszoomen / ganzes Bild zeigen"},
+    {"Drag (zoomed in)", "Ziehen (gezoomt)"},
+    {"move the picture", "Bildausschnitt verschieben"},
+    {"L / hold right mouse button", "L / rechte Maustaste halten"},
+    {"magnifier at the mouse pointer (mouse wheel = magnification)", "Lupe am Mauszeiger (Mausrad = Vergrößerung)"},
+    {"Magnifier: enlarges the picture around the mouse pointer (L, or hold the right mouse button; mouse wheel = magnification)",
+     "Lupe: vergrößert das Bild rund um den Mauszeiger (L oder rechte Maustaste halten; Mausrad = Vergrößerung)"},
+    {"Show the whole picture (0)", "Ganzes Bild zeigen (0)"},
+
     // command line
     {"Menu entry installed: ", "Menüeintrag angelegt: "},
     {"unknown option: ", "unbekannte Option: "},

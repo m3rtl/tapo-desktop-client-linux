@@ -4,6 +4,18 @@
 
 ## Deutsch
 
+### 0.3.0
+
+**Neu**
+
+- Digitaler Zoom: Mausrad über dem Bild zoomt an der Mausposition (bis 8×), Ziehen mit der
+  linken Maustaste verschiebt den Ausschnitt, **+** / **−** zoomen, **0** zeigt wieder das ganze
+  Bild. Oben links zeigt ein Chip die Zoomstufe; ein Klick darauf setzt den Zoom zurück.
+- Maus-Lupe: Eine runde Lupe folgt dem Mauszeiger und vergrößert das Bild darunter. Ein- und
+  ausschalten mit **L** oder dem Lupen-Knopf in der Leiste, oder nur solange die rechte
+  Maustaste gedrückt ist. Das Mausrad ändert dabei die Vergrößerung (1,5× bis 8×).
+- Fotos und Aufnahmen enthalten weiterhin immer das ganze Bild.
+
 ### 0.2.1
 
 **Behoben**
@@ -48,6 +60,18 @@ Kamerasuche, mehrere Kameras, Fotos und Aufnahmen, Kameraton, Vollbild, portable
 Oberfläche auf Deutsch und Englisch. Ein einzelnes statisches Programm für Linux x86-64.
 
 ## English
+
+### 0.3.0
+
+**New**
+
+- Digital zoom: the mouse wheel over the picture zooms at the pointer (up to 8×), dragging with
+  the left button moves the view, **+** / **−** zoom, **0** shows the whole picture again. A chip
+  in the top left shows the zoom level; clicking it resets the zoom.
+- Mouse magnifier: a round lens follows the pointer and enlarges the picture beneath it. Toggle
+  it with **L** or the magnifier button in the toolbar, or hold the right mouse button. The
+  mouse wheel changes its magnification (1.5× to 8×).
+- Snapshots and recordings still always contain the whole picture.
 
 ### 0.2.1
 

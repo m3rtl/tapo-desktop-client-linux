@@ -242,6 +242,12 @@ void draw_icon(ImDrawList* dl, Icon ic, ImVec2 c, float s, ImU32 col) {
             dl->AddCircle(P(-2, -2), 5.2f * u, col, 24, t);
             line(2, 2, 8, 8, t * 1.3f);
             break;
+        case Icon::Magnifier:  // lens with a plus: zoom, unlike Search
+            dl->AddCircle(P(-1.8f, -1.8f), 6.4f * u, col, 28, t);
+            line(-4.6f, -1.8f, 1.0f, -1.8f, t);
+            line(-1.8f, -4.6f, -1.8f, 1.0f, t);
+            line(2.9f, 2.9f, 8, 8, t * 1.4f);
+            break;
         case Icon::Plus:
             line(-7, 0, 7, 0, t * 1.2f);
             line(0, -7, 0, 7, t * 1.2f);

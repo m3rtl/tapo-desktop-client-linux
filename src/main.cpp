@@ -87,6 +87,14 @@ struct App {
     Uint32 rec_start = 0;
     float pad_x = 0, pad_y = 0, sent_x = 0, sent_y = 0;
 
+    // digital zoom: 1 = whole picture; (zoom_cx, zoom_cy) = middle of the visible part, 0..1
+    float zoom = 1, zoom_cx = 0.5f, zoom_cy = 0.5f;
+    bool panning = false;      // left mouse button dragging the zoomed picture
+    float pan_x = 0, pan_y = 0;  // last mouse position while panning
+    bool loupe = false;        // magnifier switched on (L / toolbar)
+    bool loupe_hold = false;   // right mouse button held: magnifier while held
+    float loupe_zoom = 3;      // magnification of the lens relative to the picture on screen
+
     char** argv = nullptr;
     std::string banner_dismissed;  // update version whose banner was closed
     std::chrono::steady_clock::time_point t0;
@@ -123,6 +131,12 @@ static const Camera* cur_cam() { return (A.cur >= 0 && A.cur < (int)A.store.cams
 
 static void set_window_title(const std::string& title);
 
+static void reset_zoom() {
+    A.zoom = 1;
+    A.zoom_cx = A.zoom_cy = 0.5f;
+    A.panning = false;
+}
+
 static void stop_ptz_motion() {
     if (A.sent_x != 0 || A.sent_y != 0) A.ptz.move(0, 0);
     A.sent_x = A.sent_y = 0;
@@ -133,6 +147,7 @@ static void open_camera(int idx) {
     A.player->set_recording(false, "", "");
     stop_ptz_motion();
     A.cur = idx;
+    reset_zoom();
     if (A.store.set.last_camera != idx) {
         A.store.set.last_camera = idx;
         A.store.save();
@@ -157,6 +172,7 @@ static void close_camera() {
     A.player->close();
     A.ptz.close();
     A.cur = -1;
+    reset_zoom();
     if (A.shown) av_frame_free(&A.shown);
     if (A.tex) {
         SDL_DestroyTexture(A.tex);
@@ -416,13 +432,102 @@ static void upload(AVFrame* f) {
                          A.conv->data[2], A.conv->linesize[2]);
 }
 
-static SDL_Rect video_rect() {
+// Where the picture sits in the window (window coordinates, the same as ImGui's and the mouse's).
+static SDL_FRect video_rect() {
     int ww, wh;
-    SDL_GetRendererOutputSize(A.ren, &ww, &wh);
-    if (!A.tex_w || !A.tex_h) return {0, 0, ww, wh};
+    SDL_GetWindowSize(A.win, &ww, &wh);
+    if (!A.tex_w || !A.tex_h) return {0, 0, (float)ww, (float)wh};
     double s = std::min((double)ww / A.tex_w, (double)wh / A.tex_h);
-    int w = (int)(A.tex_w * s + 0.5), h = (int)(A.tex_h * s + 0.5);
-    return {(ww - w) / 2, (wh - h) / 2, w, h};
+    float w = std::round(A.tex_w * s), h = std::round(A.tex_h * s);
+    return {std::round((ww - w) * 0.5f), std::round((wh - h) * 0.5f), w, h};
+}
+
+// ------------------------------------------------------------- digital zoom
+
+constexpr float kZoomMax = 8, kLoupeMin = 1.5f, kLoupeMax = 8;
+
+static bool zoomed() { return A.zoom > 1.001f; }
+
+// keeps the visible part inside the picture
+static void clamp_zoom() {
+    A.zoom = std::clamp(A.zoom, 1.0f, kZoomMax);
+    const float half = 0.5f / A.zoom;
+    A.zoom_cx = std::clamp(A.zoom_cx, half, 1 - half);
+    A.zoom_cy = std::clamp(A.zoom_cy, half, 1 - half);
+}
+
+// visible part of the picture in texture coordinates (0..1)
+static void zoom_view(float& u0, float& v0, float& u1, float& v1) {
+    const float half = 0.5f / A.zoom;
+    u0 = A.zoom_cx - half;
+    v0 = A.zoom_cy - half;
+    u1 = A.zoom_cx + half;
+    v1 = A.zoom_cy + half;
+}
+
+// texture coordinates under a window position; false if it is not on the picture
+static bool picture_at(float x, float y, float& u, float& v) {
+    if (!A.tex) return false;
+    const SDL_FRect r = video_rect();
+    if (r.w < 1 || r.h < 1 || x < r.x || y < r.y || x >= r.x + r.w || y >= r.y + r.h) return false;
+    float u0, v0, u1, v1;
+    zoom_view(u0, v0, u1, v1);
+    u = u0 + (x - r.x) / r.w * (u1 - u0);
+    v = v0 + (y - r.y) / r.h * (v1 - v0);
+    return true;
+}
+
+// Zooms so that the point under (x, y) stays where it is; outside the picture around the middle.
+static void zoom_to(float z, float x, float y) {
+    if (!A.tex) return;
+    z = std::clamp(z, 1.0f, kZoomMax);
+    if (z < 1.02f) z = 1;  // snap back to the whole picture
+    const SDL_FRect r = video_rect();
+    float u, v;
+    if (!picture_at(x, y, u, v)) {
+        x = r.x + r.w * 0.5f;
+        y = r.y + r.h * 0.5f;
+        u = A.zoom_cx;
+        v = A.zoom_cy;
+    }
+    A.zoom = z;
+    A.zoom_cx = u - ((x - r.x) / r.w - 0.5f) / z;
+    A.zoom_cy = v - ((y - r.y) / r.h - 0.5f) / z;
+    clamp_zoom();
+}
+
+// moves the zoomed picture by a mouse movement in window pixels
+static void pan_by(float dx, float dy) {
+    const SDL_FRect r = video_rect();
+    if (r.w < 1 || r.h < 1) return;
+    A.zoom_cx -= dx / r.w / A.zoom;
+    A.zoom_cy -= dy / r.h / A.zoom;
+    clamp_zoom();
+}
+
+// Draws the visible part of the picture. Geometry instead of SDL_RenderCopy: its texture
+// coordinates are not rounded to whole pixels, so panning a strongly zoomed picture stays smooth.
+// The renderer's scale maps window coordinates to pixels.
+static void draw_video() {
+    const SDL_FRect r = video_rect();
+    if (!zoomed()) {
+        SDL_RenderCopyF(A.ren, A.tex, nullptr, &r);
+        return;
+    }
+    float u0, v0, u1, v1;
+    zoom_view(u0, v0, u1, v1);
+    u0 = std::max(u0, 0.0f), v0 = std::max(v0, 0.0f), u1 = std::min(u1, 1.0f), v1 = std::min(v1, 1.0f);
+    const float x0 = r.x, y0 = r.y, x1 = r.x + r.w, y1 = r.y + r.h;
+    const SDL_Color w = {255, 255, 255, 255};
+    const SDL_Vertex vx[4] = {{{x0, y0}, w, {u0, v0}}, {{x1, y0}, w, {u1, v0}}, {{x1, y1}, w, {u1, v1}}, {{x0, y1}, w, {u0, v1}}};
+    static const int idx[6] = {0, 1, 2, 0, 2, 3};
+    if (SDL_RenderGeometry(A.ren, A.tex, vx, 4, idx, 6) != 0) {
+        // renderer without geometry support: whole-pixel source rectangle
+        const SDL_Rect src = {(int)(u0 * A.tex_w), (int)(v0 * A.tex_h), std::max(1, (int)((u1 - u0) * A.tex_w)),
+                              std::max(1, (int)((v1 - v0) * A.tex_h))};
+        const SDL_FRect d = {x0, y0, x1 - x0, y1 - y0};
+        SDL_RenderCopyF(A.ren, A.tex, &src, &d);
+    }
 }
 
 // --------------------------------------------------------------------- UI
@@ -475,7 +580,7 @@ static void ui_toolbar(float alpha) {
     ImGui::Begin("##toolbar", nullptr, kOverlayFlags | ImGuiWindowFlags_AlwaysAutoResize);
 
     // camera switcher
-    const float fixed = px(42) * (compact ? 6 : 8) + px(50) + px(13) * 2 + px(20) + px(24);
+    const float fixed = px(42) * (compact ? 7 : 9) + px(50) + px(13) * 2 + px(20) + px(24);
     const float chip_w = std::clamp(io.DisplaySize.x - fixed, px(62), px(220));
     ImVec2 p = ImGui::GetCursorScreenPos();
     bool open_menu = ImGui::InvisibleButton("##cam", ImVec2(chip_w, px(38)));
@@ -543,6 +648,12 @@ static void ui_toolbar(float alpha) {
     if (ui::icon_button("##ptz", ui::Icon::Move, tr("Show pan/tilt control – or use the arrow keys / WASD (Shift = fast)"),
                         A.show_ptz))
         A.show_ptz = !A.show_ptz;
+    ImGui::SameLine();
+    if (ui::icon_button("##loupe", ui::Icon::Magnifier,
+                        tr("Magnifier: enlarges the picture around the mouse pointer (L, or hold the right mouse button; "
+                           "mouse wheel = magnification)"),
+                        A.loupe))
+        A.loupe = !A.loupe;
     if (!compact) {
         ImGui::SameLine();
         if (ui::icon_button("##info", ui::Icon::Info, tr("Stream details (I)"), A.show_info)) A.show_info = !A.show_info;
@@ -609,6 +720,35 @@ static void ui_status_chips(float alpha) {
         if ((el / 500) % 2 == 0) dl->AddCircleFilled(ImVec2(x + pad + px(4), y + h * 0.5f), px(5), IM_COL32(240, 60, 60, 255), 16);
         dl->AddText(fb, fs, ImVec2(x + pad + px(16), y + (h - fs) * 0.5f), rgba(ui::kText), t.c_str());
         ui::redraw_in(500 - el % 500 + 1);
+        x += w + px(8);
+    }
+
+    // zoom level; a click shows the whole picture again
+    if (zoomed() && live && alpha > 0.01f) {
+        char t[16];
+        snprintf(t, sizeof t, "%.1f×", A.zoom);
+        const float w = pad + px(16) + px(8) + text_w(fb, t) + px(10) + px(14) + px(10);
+        ImGui::SetNextWindowPos(ImVec2(x, y));
+        ImGui::SetNextWindowSize(ImVec2(w, h));
+        ImGui::PushStyleVar(ImGuiStyleVar_Alpha, alpha);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowRounding, h * 0.5f);
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowMinSize, ImVec2(px(10), px(10)));
+        ImGui::PushStyleColor(ImGuiCol_WindowBg, ui::kOverlay);
+        ImGui::Begin("##zoomchip", nullptr, kOverlayFlags);
+        const ImVec2 p = ImGui::GetCursorScreenPos();
+        const bool reset = ImGui::InvisibleButton("##zoomreset", ImVec2(w, h));
+        ImDrawList* wl = ImGui::GetWindowDrawList();
+        if (ImGui::IsItemHovered() || ImGui::IsItemActive())
+            wl->AddRectFilled(p, ImVec2(p.x + w, p.y + h), ImGui::GetColorU32(ImVec4(1, 1, 1, ImGui::IsItemActive() ? 0.16f : 0.10f)), h * 0.5f);
+        ui::tooltip(tr("Show the whole picture (0)"));
+        ui::draw_icon(wl, ui::Icon::Magnifier, ImVec2(p.x + pad + px(8), p.y + h * 0.5f), px(17), ImGui::GetColorU32(ui::kAccentHover));
+        wl->AddText(fb, fs, ImVec2(p.x + pad + px(24), p.y + (h - fs) * 0.5f), ImGui::GetColorU32(ui::kText), t);
+        ui::draw_icon(wl, ui::Icon::Close, ImVec2(p.x + w - px(10) - px(7), p.y + h * 0.5f), px(13), ImGui::GetColorU32(ui::kMuted));
+        ImGui::End();
+        ImGui::PopStyleColor();
+        ImGui::PopStyleVar(4);
+        if (reset) reset_zoom();
     }
 
     if (A.show_info) {
@@ -640,6 +780,77 @@ static void ui_status_chips(float alpha) {
         }
         ui::redraw_in(1000);
     }
+}
+
+static bool loupe_on() { return (A.loupe || A.loupe_hold) && cur_cam() && A.tex && !any_dialog(); }
+
+// The magnifier follows the mouse over the picture; the mouse cursor shows what a drag does.
+static void ui_view_mouse() {
+    ImGuiIO& io = ImGui::GetIO();
+    if (!cur_cam() || !A.tex || any_dialog() || io.WantCaptureMouse) return;
+    if (A.panning) {
+        ImGui::SetMouseCursor(ImGuiMouseCursor_ResizeAll);
+        return;
+    }
+    const ImVec2 m = io.MousePos;
+    float u, v;
+    if (!ImGui::IsMousePosValid(&m) || !picture_at(m.x, m.y, u, v)) return;
+    if (!loupe_on()) {
+        if (zoomed()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        return;
+    }
+    const SDL_FRect r = video_rect();
+    const float R = std::clamp(std::min(r.w, r.h) * 0.22f, px(60), px(160));
+    // texture units per window pixel inside the lens
+    const float su = 1.0f / (r.w * A.zoom * A.loupe_zoom), sv = 1.0f / (r.h * A.zoom * A.loupe_zoom);
+    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+    dl->AddCircleFilled(m, R, IM_COL32(0, 0, 0, 255), 0);
+    // The lens as a fan of triangles, cut to the picture's edge: SDL rejects every texture
+    // coordinate outside 0..1 – and with it the whole background layer.
+    const ImVec2 lo(m.x - u / su, m.y - v / sv), hi(m.x + (1 - u) / su, m.y + (1 - v) / sv);
+    const int N = 72;
+    dl->PushTextureID((ImTextureID)(intptr_t)A.tex);
+    dl->PrimReserve(N * 3, N + 1);
+    const ImDrawIdx base = (ImDrawIdx)dl->_VtxCurrentIdx;
+    auto vtx = [&](ImVec2 q) {
+        q.x = std::clamp(q.x, lo.x, hi.x);
+        q.y = std::clamp(q.y, lo.y, hi.y);
+        const ImVec2 t(std::clamp(u + (q.x - m.x) * su, 0.0f, 1.0f), std::clamp(v + (q.y - m.y) * sv, 0.0f, 1.0f));
+        dl->PrimWriteVtx(q, t, IM_COL32_WHITE);
+    };
+    vtx(m);
+    for (int i = 0; i < N; i++) {
+        const float ang = i * 6.2831853f / N;
+        vtx(ImVec2(m.x + std::cos(ang) * R, m.y + std::sin(ang) * R));
+    }
+    for (int i = 0; i < N; i++) {
+        dl->PrimWriteIdx(base);
+        dl->PrimWriteIdx((ImDrawIdx)(base + 1 + i));
+        dl->PrimWriteIdx((ImDrawIdx)(base + 1 + (i + 1) % N));
+    }
+    dl->PopTextureID();
+    dl->AddCircle(m, R + px(1.5f), IM_COL32(0, 0, 0, 120), 0, px(3));
+    dl->AddCircle(m, R, IM_COL32(255, 255, 255, 220), 0, px(2));
+    // small cross instead of the mouse pointer, which would hide the middle
+    const float g = px(4), l = px(10);
+    for (int pass = 0; pass < 2; pass++) {
+        const ImU32 col = pass ? IM_COL32(255, 255, 255, 230) : IM_COL32(0, 0, 0, 140);
+        const float th = pass ? px(1.5f) : px(3.5f);
+        dl->AddLine(ImVec2(m.x - l, m.y), ImVec2(m.x - g, m.y), col, th);
+        dl->AddLine(ImVec2(m.x + g, m.y), ImVec2(m.x + l, m.y), col, th);
+        dl->AddLine(ImVec2(m.x, m.y - l), ImVec2(m.x, m.y - g), col, th);
+        dl->AddLine(ImVec2(m.x, m.y + g), ImVec2(m.x, m.y + l), col, th);
+    }
+    char t[16];
+    snprintf(t, sizeof t, "%.1f×", A.loupe_zoom);
+    ImFont* f = ui::font_bold;
+    const float fs = f->FontSize * 0.86f;
+    const ImVec2 ts = f->CalcTextSizeA(fs, FLT_MAX, 0, t);
+    const ImVec2 tp(m.x - ts.x * 0.5f, m.y + R - ts.y - px(12));
+    dl->AddRectFilled(ImVec2(tp.x - px(8), tp.y - px(3)), ImVec2(tp.x + ts.x + px(8), tp.y + ts.y + px(3)), rgba(ui::kOverlay),
+                      (ts.y + px(6)) * 0.5f);
+    dl->AddText(f, fs, tp, rgba(ui::kText), t);
+    ImGui::SetMouseCursor(ImGuiMouseCursor_None);
 }
 
 static void ui_center_status() {
@@ -1516,7 +1727,7 @@ static void ui_settings() {
 
 static void ui_help() {
     if (!A.show_help) return;
-    if (!begin_dialog("Keyboard shortcuts", "help", &A.show_help, 600, 640)) return;
+    if (!begin_dialog("Keyboard shortcuts", "help", &A.show_help, 620, 760)) return;
     struct Key {
         const char *keys, *what;  // what == nullptr: section title
     };
@@ -1529,6 +1740,11 @@ static void ui_help() {
         {"I", "show / hide stream details"},
         {"F / F11 / double-click", "fullscreen"},
         {"R", "reconnect"},
+        {"Zoom", nullptr},
+        {"Mouse wheel", "zoom in / out at the mouse pointer"},
+        {"+ / - / 0", "zoom in / out / show the whole picture"},
+        {"Drag (zoomed in)", "move the picture"},
+        {"L / hold right mouse button", "magnifier at the mouse pointer (mouse wheel = magnification)"},
         {"Pan and tilt", nullptr},
         {"Arrow keys / WASD", "pan / tilt while held (Shift = fast)"},
         {"Space", "stop pan / tilt"},
@@ -1660,8 +1876,9 @@ static void ui_toast() {
 // ------------------------------------------------------------------ input
 
 static void handle_key(const SDL_KeyboardEvent& k) {
-    if (k.repeat) return;
     SDL_Keycode c = k.keysym.sym;
+    const bool zoom_key = c == SDLK_PLUS || c == SDLK_EQUALS || c == SDLK_KP_PLUS || c == SDLK_MINUS || c == SDLK_KP_MINUS;
+    if (k.repeat && !zoom_key) return;  // holding + or - keeps zooming
     if (c == SDLK_ESCAPE) {
         // an open drop-down closes first (ImGui handles that itself)
         if (ImGui::IsPopupOpen("", ImGuiPopupFlags_AnyPopupId | ImGuiPopupFlags_AnyPopupLevel)) return;
@@ -1706,6 +1923,20 @@ static void handle_key(const SDL_KeyboardEvent& k) {
         case SDLK_p: snapshot(); break;
         case SDLK_v: toggle_record(); break;
         case SDLK_SPACE: stop_ptz_motion(); break;
+        case SDLK_PLUS:
+        case SDLK_EQUALS:  // the + key without Shift on US keyboards
+        case SDLK_KP_PLUS:
+            if (cur_cam()) zoom_to(A.zoom * 1.25f, -1, -1);
+            break;
+        case SDLK_MINUS:
+        case SDLK_KP_MINUS:
+            if (cur_cam()) zoom_to(A.zoom / 1.25f, -1, -1);
+            break;
+        case SDLK_0:
+        case SDLK_KP_0: reset_zoom(); break;
+        case SDLK_l:
+            if (cur_cam()) A.loupe = !A.loupe;
+            break;
         case SDLK_PAGEUP:
         case SDLK_PAGEDOWN:
             if (A.store.cams.size() > 1) {
@@ -1717,6 +1948,38 @@ static void handle_key(const SDL_KeyboardEvent& k) {
         default:
             if (c >= SDLK_1 && c <= SDLK_8 && cur_cam()) A.ptz.goto_preset(c - SDLK_1);
             break;
+    }
+}
+
+// Mouse wheel over the picture: zoom at the pointer, or with the magnifier its magnification.
+static void handle_wheel(const SDL_MouseWheelEvent& w) {
+    if (ImGui::GetIO().WantCaptureMouse || any_dialog() || !cur_cam() || !A.tex) return;
+    float dy = w.preciseY;
+    if (w.direction == SDL_MOUSEWHEEL_FLIPPED) dy = -dy;
+    if (dy == 0) return;
+    if (loupe_on()) A.loupe_zoom = std::clamp(A.loupe_zoom + 0.5f * dy, kLoupeMin, kLoupeMax);
+    else zoom_to(A.zoom * std::pow(1.25f, dy), (float)w.mouseX, (float)w.mouseY);
+}
+
+static void handle_button(const SDL_MouseButtonEvent& b) {
+    const bool free = !ImGui::GetIO().WantCaptureMouse && !any_dialog() && cur_cam() && A.tex;
+    if (b.type == SDL_MOUSEBUTTONUP) {
+        if (b.button == SDL_BUTTON_LEFT) A.panning = false;
+        if (b.button == SDL_BUTTON_RIGHT) A.loupe_hold = false;
+        return;
+    }
+    float u, v;
+    if (b.button == SDL_BUTTON_LEFT) {
+        if (b.clicks == 2 && !ImGui::GetIO().WantCaptureMouse && !any_dialog()) {
+            A.panning = false;
+            toggle_fullscreen();
+        } else if (free && zoomed() && picture_at((float)b.x, (float)b.y, u, v)) {
+            A.panning = true;
+            A.pan_x = (float)b.x;
+            A.pan_y = (float)b.y;
+        }
+    } else if (b.button == SDL_BUTTON_RIGHT && free) {
+        A.loupe_hold = true;
     }
 }
 
@@ -1924,15 +2187,28 @@ int main(int argc, char** argv) {
                 switch (e.type) {
                     case SDL_QUIT: A.running = false; break;
                     case SDL_KEYDOWN: handle_key(e.key); break;
-                    case SDL_MOUSEMOTION: A.last_mouse = SDL_GetTicks(); break;
-                    case SDL_MOUSEBUTTONDOWN:
+                    case SDL_MOUSEMOTION:
                         A.last_mouse = SDL_GetTicks();
-                        if (e.button.button == SDL_BUTTON_LEFT && e.button.clicks == 2 &&
-                            !ImGui::GetIO().WantCaptureMouse && !any_dialog())
-                            toggle_fullscreen();
+                        if (A.panning) {
+                            pan_by(e.motion.x - A.pan_x, e.motion.y - A.pan_y);
+                            A.pan_x = (float)e.motion.x;
+                            A.pan_y = (float)e.motion.y;
+                        }
+                        break;
+                    case SDL_MOUSEWHEEL:
+                        A.last_mouse = SDL_GetTicks();
+                        handle_wheel(e.wheel);
+                        break;
+                    case SDL_MOUSEBUTTONDOWN:
+                    case SDL_MOUSEBUTTONUP:
+                        A.last_mouse = SDL_GetTicks();
+                        handle_button(e.button);
                         break;
                     case SDL_WINDOWEVENT:
-                        if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) stop_ptz_motion();
+                        if (e.window.event == SDL_WINDOWEVENT_FOCUS_LOST) {
+                            stop_ptz_motion();
+                            A.panning = A.loupe_hold = false;
+                        }
                         break;
                     default: break;
                 }
@@ -1993,6 +2269,7 @@ int main(int argc, char** argv) {
 
         if (dialog) ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(0, 0, 0, 150));
         else ui_status_chips(alpha);
+        ui_view_mouse();
         ui_toolbar(alpha);
         ui_ptz(alpha);
         ui_center_status();
@@ -2012,10 +2289,7 @@ int main(int argc, char** argv) {
         SDL_RenderSetScale(A.ren, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
         SDL_SetRenderDrawColor(A.ren, 0, 0, 0, 255);
         SDL_RenderClear(A.ren);
-        if (A.tex) {
-            SDL_Rect r = video_rect();
-            SDL_RenderCopy(A.ren, A.tex, nullptr, &r);
-        }
+        if (A.tex) draw_video();
         ImGui_ImplSDLRenderer2_RenderDrawData(ImGui::GetDrawData(), A.ren);
         SDL_RenderPresent(A.ren);
         if (first_frame) {

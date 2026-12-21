@@ -166,6 +166,10 @@ eine da, lädt es die Datei herunter, prüft sie anhand der Prüfsumme (SHA-256,
 | F / F11 / Doppelklick | Vollbild |
 | Bild↑ / Bild↓ | vorherige / nächste Kamera |
 | R | neu verbinden |
+| Mausrad | an der Mausposition zoomen |
+| + / − / 0 | hineinzoomen / herauszoomen / ganzes Bild |
+| Ziehen (gezoomt) | Bildausschnitt verschieben |
+| L / rechte Maustaste halten | Lupe am Mauszeiger (Mausrad = Vergrößerung) |
 | C | Kameras verwalten |
 | F2 | Einstellungen |
 | F1 | Hilfe |

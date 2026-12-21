@@ -160,6 +160,10 @@ takes to use the new version.
 | F / F11 / double-click | fullscreen |
 | PgUp / PgDn | previous / next camera |
 | R | reconnect |
+| Mouse wheel | zoom at the mouse pointer |
+| + / − / 0 | zoom in / out / whole picture |
+| Drag (zoomed in) | move the picture |
+| L / hold right mouse button | magnifier at the mouse pointer (mouse wheel = magnification) |
 | C | manage cameras |
 | F2 | settings |
 | F1 | help |
