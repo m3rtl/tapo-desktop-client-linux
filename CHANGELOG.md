@@ -4,6 +4,29 @@
 
 ## Deutsch
 
+### 0.4.0
+
+**Neu**
+
+- Bild ausrichten (Taste **E**): automatisch, mit einer Linie entlang einer Kante oder von Hand
+  bis ±45°, dazu Vierteldrehungen und Spiegeln. Schräge Ränder werden ausgeblendet.
+- Filter und Effekte: vier Vorlagen, automatischer Kontrast, acht Regler und fünf Effekte, je
+  Kamera gespeichert. Fotos zeigen das bearbeitete Bild (abschaltbar), Aufnahmen immer das Original.
+- Rasteransicht (**G**, `--grid`): mehrere Kameras gleichzeitig.
+- Mini-Fenster (**T**), das im Vordergrund bleibt.
+- Bewegungsmeldungen und automatische Clips mit Vorlauf und Speicherlimit, ab Werk aus. Ist das
+  Limit erreicht, werden die ältesten Bewegungsclips gelöscht.
+- Galerie (**B**) für Fotos, Aufnahmen und Clips.
+- Positionen speichern, umbenennen, ersetzen und löschen.
+- Passwörter auf Wunsch im Schlüsselbund. **Achtung:** 0.3.0 und älter kann sie dort nicht lesen.
+- Dekodieren auf der Grafikkarte (VAAPI), ab Werk aus. Reagiert der Treiber nicht mehr, startet das
+  Programm neu und schaltet die Option ab.
+
+**Behoben**
+
+- Eine vorhandene, aber nicht lesbare Konfiguration wird nicht mehr überschrieben.
+- Kommt der Stopp-Befehl beim Schwenken nicht an, wird er wiederholt.
+
 ### 0.3.0
 
 **Neu**
@@ -60,6 +83,29 @@ Kamerasuche, mehrere Kameras, Fotos und Aufnahmen, Kameraton, Vollbild, portable
 Oberfläche auf Deutsch und Englisch. Ein einzelnes statisches Programm für Linux x86-64.
 
 ## English
+
+### 0.4.0
+
+**New**
+
+- Straightening (key **E**): automatic, by drawing a line along an edge or by hand up to ±45°, plus
+  quarter turns and mirroring. Slanted borders are hidden.
+- Filters and effects: four presets, automatic contrast, eight sliders and five effects, stored per
+  camera. Snapshots show the edited picture (can be turned off), recordings always the original.
+- Grid view (**G**, `--grid`): several cameras at once.
+- Mini window (**T**) that stays on top.
+- Motion notifications and automatic clips with pre-roll and a storage limit, off by default. When
+  the limit is reached, the oldest motion clips are deleted.
+- Gallery (**B**) for snapshots, recordings and clips.
+- Save, rename, replace and delete presets.
+- Passwords in the desktop keyring if you like. **Note:** 0.3.0 and older cannot read them there.
+- Decoding on the graphics card (VAAPI), off by default. If the driver stops responding, the program
+  restarts and turns the option off.
+
+**Fixed**
+
+- A configuration that exists but cannot be read is no longer overwritten.
+- If the stop command does not reach the camera while panning, it is sent again.
 
 ### 0.3.0
 

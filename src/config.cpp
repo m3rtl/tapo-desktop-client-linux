@@ -9,6 +9,7 @@
 #include <cstring>
 #include <ctime>
 #include <climits>
+#include <random>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -70,6 +71,19 @@ std::string timestamp_now() {
     return b;
 }
 
+std::string new_camera_id() {
+    std::random_device rd;
+    char b[20];
+    snprintf(b, sizeof b, "%08x%04x", (unsigned)rd(), (unsigned)rd() & 0xffffu);
+    return b;
+}
+
+std::string cache_dir(const Store& st) {
+    if (st.portable) return exe_dir() + "/tapo-desktop-cache";
+    const char* xc = getenv("XDG_CACHE_HOME");
+    return ((xc && *xc) ? std::string(xc) : home_dir() + "/.cache") + "/tapo-desktop";
+}
+
 static std::string trim(const std::string& s) {
     size_t a = s.find_first_not_of(" \t\r\n");
     if (a == std::string::npos) return "";
@@ -115,10 +129,49 @@ std::string default_media_dir() {
     return dir + "/Tapo Desktop";
 }
 
+struct LookInt {
+    const char* key;
+    int Look::*field;
+};
+static const LookInt kLookInts[] = {
+    {"brightness", &Look::brightness}, {"contrast", &Look::contrast}, {"shadows", &Look::shadows},
+    {"saturation", &Look::saturation}, {"warmth", &Look::warmth},     {"clarity", &Look::clarity},
+    {"sharpness", &Look::sharpness},   {"denoise", &Look::denoise},
+};
+
+static void load_look(Look& l, const std::string& k, const std::string& v) {
+    if (k == "straighten") l.angle = (float)atof(v.c_str());
+    else if (k == "rotate") l.quarter = atoi(v.c_str()) / 90;
+    else if (k == "mirror") {
+        l.flip_h = v == "horizontal" || v == "both";
+        l.flip_v = v == "vertical" || v == "both";
+    } else if (k == "straighten_crop") l.crop = truthy(v);
+    else if (k == "auto_levels") l.auto_levels = truthy(v);
+    else if (k == "effect") l.effect = effect_from_key(v.c_str());
+    else
+        for (auto& i : kLookInts)
+            if (k == i.key) l.*i.field = atoi(v.c_str());
+}
+
+// Only what differs from the default is written.
+static void save_look(FILE* f, const Look& l) {
+    // whole tenths, written without the C library's locale
+    const int tenths = (int)(l.angle * 10 + (l.angle < 0 ? -0.5f : 0.5f));
+    if (tenths) fprintf(f, "straighten = %s%d.%d\n", tenths < 0 ? "-" : "", abs(tenths) / 10, abs(tenths) % 10);
+    if (l.quarter) fprintf(f, "rotate = %d\n", l.quarter * 90);
+    if (l.flip_h || l.flip_v) fprintf(f, "mirror = %s\n", l.flip_h && l.flip_v ? "both" : l.flip_h ? "horizontal" : "vertical");
+    if (!l.crop) fprintf(f, "straighten_crop = off\n");
+    if (l.auto_levels) fprintf(f, "auto_levels = on\n");
+    for (auto& i : kLookInts)
+        if (l.*i.field) fprintf(f, "%s = %d\n", i.key, l.*i.field);
+    if (l.effect != Effect::None) fprintf(f, "effect = %s\n", effect_key(l.effect));
+}
+
 void Store::locate(const std::string& explicit_path) {
     if (!explicit_path.empty()) {
         path = explicit_path;
         portable = false;
+        custom_path = true;
         return;
     }
     // portable mode: tapo-desktop.ini next to the executable (e.g. on a USB stick)
@@ -137,8 +190,13 @@ void Store::locate(const std::string& explicit_path) {
 bool Store::load() {
     cams.clear();
     set = Settings();
+    unreadable = false;
     FILE* f = fopen(path.c_str(), "r");
     if (!f) {
+        if (errno != ENOENT) {
+            unreadable = true;
+            logf("cannot read %s: %s", path.c_str(), strerror(errno));
+        }
         set.media_dir = default_media_dir();
         return false;
     }
@@ -170,6 +228,12 @@ bool Store::load() {
             else if (k == "onvif_port") c.onvif_port = atoi(v.c_str());
             else if (k == "stream_hd") c.stream_hd = v;
             else if (k == "stream_sd") c.stream_sd = v;
+            else if (k == "id") c.id = v;
+            else if (k == "password_in") c.in_keyring = v == "keyring";
+            else if (k == "former_name") c.file_names.push_back(v);
+            else if (k == "motion_notify") c.motion_notify = truthy(v);
+            else if (k == "motion_record") c.motion_record = truthy(v);
+            else load_look(c.look, k, v);
         } else if (sec == "settings") {
             if (k == "last_camera") set.last_camera = atoi(v.c_str());
             else if (k == "start_quality") set.start_sd = (v == "sd" || v == "SD");
@@ -186,6 +250,16 @@ bool Store::load() {
             else if (k == "update_auto") set.update_auto = truthy(v);
             else if (k == "update_last") set.update_last = atoll(v.c_str());
             else if (k == "update_skip") set.update_skip = v;
+            else if (k == "hw_decode") set.hw_decode = truthy(v);
+            else if (k == "photo_look") set.photo_look = truthy(v);
+            else if (k == "keyring") {
+                set.keyring_asked = true;
+                set.use_keyring = truthy(v);
+            } else if (k == "motion_gap") set.motion_gap = atoi(v.c_str());
+            else if (k == "clip_pre") set.clip_pre = atoi(v.c_str());
+            else if (k == "clip_post") set.clip_post = atoi(v.c_str());
+            else if (k == "clip_limit_gb") set.clip_limit_gb = atoi(v.c_str());
+            else if (k == "mini_window") sscanf(v.c_str(), "%d %d %d", &set.mini_x, &set.mini_y, &set.mini_w);
             else if (k == "media_dir") set.media_dir = (v.rfind("~/", 0) == 0) ? home_dir() + v.substr(1) : v;
         }
     }
@@ -197,7 +271,22 @@ bool Store::load() {
         if (c.stream_hd.empty()) c.stream_hd = "stream1";
         if (c.stream_sd.empty()) c.stream_sd = "stream2";
         if (c.name.empty()) c.name = c.host;
+        // every camera needs its own id; it is written with the next save
+        bool dup = c.id.empty();
+        for (auto* o = &cams[0]; !dup && o != &c; o++) dup = o->id == c.id;
+        if (dup) {
+            c.id = new_camera_id();
+            ids_added = true;
+            // the keyring entry of a copied section belongs to the original
+        }
+        if (c.in_keyring && !c.password.empty()) c.in_keyring = false;  // a password typed into the file wins
+        c.pw_missing = c.in_keyring;
+        c.look.sanitize();
     }
+    set.motion_gap = set.motion_gap < 5 ? 5 : set.motion_gap > 3600 ? 3600 : set.motion_gap;
+    set.clip_pre = set.clip_pre < 0 ? 0 : set.clip_pre > 30 ? 30 : set.clip_pre;
+    set.clip_post = set.clip_post < 5 ? 5 : set.clip_post > 120 ? 120 : set.clip_post;
+    if (set.clip_limit_gb < 0) set.clip_limit_gb = 10;
     if (set.ptz_speed < 0.1f || set.ptz_speed > 1.0f) set.ptz_speed = 0.5f;
     if (set.decoder_threads < 1 || set.decoder_threads > 16) set.decoder_threads = 2;
     if (set.startup_timeout < 2) set.startup_timeout = 8;
@@ -208,6 +297,7 @@ bool Store::load() {
 }
 
 bool Store::save() const {
+    if (unreadable) return false;
     size_t sl = path.rfind('/');
     if (sl != std::string::npos) mkdirs(path.substr(0, sl), 0700);
     std::string tmp = path + ".tmp";
@@ -218,7 +308,7 @@ bool Store::save() const {
         logf("cannot write %s: %s", tmp.c_str(), strerror(errno));
         return false;
     }
-    fprintf(f, "# Tapo Desktop configuration – contains camera passwords, keep private.\n\n");
+    fprintf(f, "# Tapo Desktop configuration – may contain camera passwords, keep private.\n\n");
     fprintf(f, "[settings]\n");
     fprintf(f, "last_camera = %d\n", set.last_camera);
     fprintf(f, "start_quality = %s\n", set.start_sd ? "sd" : "hd");
@@ -235,13 +325,27 @@ bool Store::save() const {
     fprintf(f, "update_auto = %s\n", set.update_auto ? "on" : "off");
     fprintf(f, "update_last = %lld\n", set.update_last);
     fprintf(f, "update_skip = %s\n", quote_if_needed(set.update_skip).c_str());
+    fprintf(f, "hw_decode = %s\n", set.hw_decode ? "on" : "off");
+    fprintf(f, "photo_look = %s\n", set.photo_look ? "on" : "off");
+    if (set.keyring_asked) fprintf(f, "keyring = %s\n", set.use_keyring ? "on" : "off");
+    fprintf(f, "motion_gap = %d\n", set.motion_gap);
+    fprintf(f, "clip_pre = %d\n", set.clip_pre);
+    fprintf(f, "clip_post = %d\n", set.clip_post);
+    fprintf(f, "clip_limit_gb = %d\n", set.clip_limit_gb);
+    if (set.mini_w > 0) fprintf(f, "mini_window = %d %d %d\n", set.mini_x, set.mini_y, set.mini_w);
     fprintf(f, "media_dir = %s\n", quote_if_needed(set.media_dir).c_str());
     for (const auto& c : cams) {
         fprintf(f, "\n[camera]\n");
         fprintf(f, "name = %s\n", quote_if_needed(c.name).c_str());
         fprintf(f, "host = %s\n", c.host.c_str());
         fprintf(f, "user = %s\n", quote_if_needed(c.user).c_str());
-        fprintf(f, "password = %s\n", quote_if_needed(c.password).c_str());
+        if (c.in_keyring) fprintf(f, "password_in = keyring\n");
+        else fprintf(f, "password = %s\n", quote_if_needed(c.password).c_str());
+        fprintf(f, "id = %s\n", c.id.c_str());
+        for (const auto& n : c.file_names) fprintf(f, "former_name = %s\n", quote_if_needed(n).c_str());
+        if (c.motion_notify) fprintf(f, "motion_notify = on\n");
+        if (c.motion_record) fprintf(f, "motion_record = on\n");
+        save_look(f, c.look);
         fprintf(f, "rtsp_port = %d\n", c.rtsp_port);
         fprintf(f, "onvif_port = %d\n", c.onvif_port);
         fprintf(f, "stream_hd = %s\n", c.stream_hd.c_str());

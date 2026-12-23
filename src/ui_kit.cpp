@@ -281,6 +281,66 @@ void draw_icon(ImDrawList* dl, Icon ic, ImVec2 c, float s, ImU32 col) {
                                   P(ex - cosf(a1) * 3.4f, ey - sinf(a1) * 3.4f), col);
             break;
         }
+        case Icon::Grid:
+            for (float x : {-7.6f, 1.2f})
+                for (float y : {-7.6f, 1.2f}) dl->AddRect(P(x, y), P(x + 6.4f, y + 6.4f), col, 1.4f * u, 0, t);
+            break;
+        case Icon::Mini:  // small window in front of a big one
+            poly({P(-0.6f, 6.5f), P(-8.5f, 6.5f), P(-8.5f, -6.5f), P(8.5f, -6.5f), P(8.5f, -0.6f)});
+            dl->AddRectFilled(P(1.4f, 1.4f), P(9.2f, 7.4f), col, 1.2f * u);
+            break;
+        case Icon::Gallery:  // picture with a mountain
+            dl->AddRect(P(-8.4f, -7), P(8.4f, 7), col, 2.2f * u, 0, t);
+            poly({P(-7.6f, 4.6f), P(-2.6f, -1), P(1, 2.8f), P(3.6f, 0.4f), P(7.6f, 4.4f)});
+            dot(3.8f, -3.2f, 1.5f);
+            break;
+        case Icon::Sliders:
+            for (int i = 0; i < 3; i++) {
+                const float y = -5.6f + 5.6f * i, k = i == 0 ? 2.8f : i == 1 ? -3.4f : 4.4f;
+                line(-8.4f, y, k - 2.2f, y, t);
+                line(k + 2.2f, y, 8.4f, y, t);
+                dl->AddCircle(P(k, y), 2.2f * u, col, 16, t);
+            }
+            break;
+        case Icon::More:
+            for (float x : {-6.0f, 0.0f, 6.0f}) dot(x, 0, 1.8f);
+            break;
+        case Icon::Trash:
+            line(-7.5f, -5, 7.5f, -5, t);
+            poly({P(-2.8f, -5.2f), P(-2.8f, -8), P(2.8f, -8), P(2.8f, -5.2f)});
+            poly({P(-5.8f, -4.4f), P(-5, 8), P(5, 8), P(5.8f, -4.4f)});
+            break;
+        case Icon::Folder:
+            poly({P(-8.4f, 6.5f), P(-8.4f, -6.5f), P(-2.6f, -6.5f), P(-0.6f, -4), P(8.4f, -4), P(8.4f, 6.5f)}, true);
+            break;
+        case Icon::TurnRight:
+        case Icon::TurnLeft: {
+            const float m = ic == Icon::TurnRight ? 1.0f : -1.0f;
+            for (int i = 0; i <= 20; i++) {
+                const float a = -pi * 0.95f + i / 20.0f * pi * 1.35f;
+                dl->PathLineTo(P(m * cosf(a) * 6.6f, 1 + sinf(a) * 6.6f));
+            }
+            dl->PathStroke(col, 0, t);
+            const float a = pi * 0.40f, ex = cosf(a) * 6.6f, ey = 1 + sinf(a) * 6.6f;
+            dl->AddTriangleFilled(P(m * (ex - 4.6f), ey + 1.2f), P(m * (ex + 0.6f), ey - 3.0f), P(m * (ex + 0.8f), ey + 3.4f), col);
+            break;
+        }
+        case Icon::MirrorH:
+        case Icon::MirrorV: {
+            auto Q = [&](float x, float y) { return ic == Icon::MirrorH ? P(x, y) : P(y, x); };
+            for (float y = -8.5f; y < 8; y += 4.4f) dl->AddLine(Q(0, y), Q(0, y + 2.6f), col, t);
+            dl->AddTriangleFilled(Q(-2.6f, -6), Q(-2.6f, 6), Q(-9, 6), col);
+            dl->AddTriangle(Q(2.6f, -6), Q(2.6f, 6), Q(9, 6), col, t);
+            break;
+        }
+        case Icon::Motion:  // bell
+            poly({P(-7.4f, 4.4f), P(-5.2f, 1.4f), P(-5.2f, -2.4f), P(-3.6f, -6), P(0, -7.6f), P(3.6f, -6), P(5.2f, -2.4f), P(5.2f, 1.4f), P(7.4f, 4.4f)}, true);
+            dl->AddCircleFilled(P(0, 7.2f), 1.8f * u, col, 12);
+            break;
+        case Icon::Back:
+            line(-7, 0, 7.5f, 0, t);
+            poly({P(-1.6f, -5.6f), P(-7.2f, 0), P(-1.6f, 5.6f)});
+            break;
         case Icon::ChevronDown: poly({P(-4.5f, -2.2f), P(0, 2.4f), P(4.5f, -2.2f)}); break;
     }
 }

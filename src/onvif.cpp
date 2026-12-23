@@ -22,6 +22,7 @@ extern "C" {
 #include <netinet/in.h>
 #include <poll.h>
 #include <random>
+#include <strings.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -58,6 +59,38 @@ static std::string xml_escape(const std::string& s) {
     return o;
 }
 
+static std::string xml_unescape(const std::string& s) {
+    static const char* const ent[][2] = {{"&amp;", "&"}, {"&lt;", "<"}, {"&gt;", ">"}, {"&quot;", "\""}, {"&apos;", "'"}, {"&#39;", "'"}, {"&#34;", "\""}};
+    std::string o;
+    for (size_t i = 0; i < s.size();) {
+        bool hit = false;
+        if (s[i] == '&')
+            for (auto& e : ent)
+                if (s.compare(i, strlen(e[0]), e[0]) == 0) {
+                    o += e[1];
+                    i += strlen(e[0]);
+                    hit = true;
+                    break;
+                }
+        if (!hit) o += s[i++];
+    }
+    return o;
+}
+
+static std::string trim_xml(const std::string& s) {
+    const size_t a = s.find_first_not_of(" \t\r\n");
+    return a == std::string::npos ? "" : s.substr(a, s.find_last_not_of(" \t\r\n") - a + 1);
+}
+
+// LC_NUMERIC stays "C" (main() only sets LC_CTYPE), so both use a point as XML demands
+static float parse_float(const std::string& s) { return (float)atof(s.c_str()); }
+
+static std::string dec(float v, int digits) {
+    char b[48];
+    snprintf(b, sizeof b, "%.*f", digits, v);
+    return b;
+}
+
 // text content of the first element with the given local name (any namespace prefix)
 static std::string xml_text(const std::string& s, const std::string& local, size_t from = 0, size_t* end = nullptr) {
     size_t p = from;
@@ -90,7 +123,26 @@ static std::string attr(const std::string& s, size_t tag_pos, const std::string&
     return q == std::string::npos ? "" : s.substr(p, q - p);
 }
 
-static int tcp_connect(const std::string& host, int port, int timeout_ms) {
+using Abort = const std::atomic<bool>*;
+
+// poll() in short slices so that a closing window does not wait for a silent camera
+static int poll_abort(int fd, short ev, int timeout_ms, Abort abort) {
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    for (;;) {
+        if (abort && *abort) return -1;
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        const long left = timeout_ms - ((now.tv_sec - t0.tv_sec) * 1000 + (now.tv_nsec - t0.tv_nsec) / 1000000);
+        if (left <= 0) return 0;
+        struct pollfd pf = {fd, ev, 0};
+        const int r = poll(&pf, 1, (int)(abort ? std::min(left, 100L) : left));
+        if (r > 0) return 1;
+        if (r < 0 && errno != EINTR) return -1;
+    }
+}
+
+static int tcp_connect(const std::string& host, int port, int timeout_ms, Abort abort) {
     struct addrinfo hints{}, *res = nullptr;
     hints.ai_socktype = SOCK_STREAM;
     char ps[16];
@@ -102,9 +154,8 @@ static int tcp_connect(const std::string& host, int port, int timeout_ms) {
         if (fd < 0) continue;
         int r = connect(fd, ai->ai_addr, ai->ai_addrlen);
         if (r < 0 && errno == EINPROGRESS) {
-            struct pollfd pf = {fd, POLLOUT, 0};
             r = -1;
-            if (poll(&pf, 1, timeout_ms) == 1) {
+            if (poll_abort(fd, POLLOUT, timeout_ms, abort) == 1) {
                 int err = 0;
                 socklen_t l = sizeof err;
                 getsockopt(fd, SOL_SOCKET, SO_ERROR, &err, &l);
@@ -114,7 +165,6 @@ static int tcp_connect(const std::string& host, int port, int timeout_ms) {
         if (r == 0) {
             fcntl(fd, F_SETFL, fcntl(fd, F_GETFL) & ~O_NONBLOCK);
             struct timeval tv = {timeout_ms / 1000, (timeout_ms % 1000) * 1000};
-            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
             setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
             break;
         }
@@ -174,32 +224,38 @@ static std::string wsse_header(const std::string& user, const std::string& pw, l
 
 // POST a SOAP request; returns HTTP status (0 = network error). resp = full HTTP response.
 static int soap_post(const std::string& host, int port, const std::string& body, const std::string* user,
-                     const std::string* pw, long long offset, std::string& resp, int timeout_ms) {
+                     const std::string* pw, long long offset, std::string& resp, int timeout_ms, Abort abort = nullptr,
+                     const std::string& path = "/onvif/service") {
     std::string env = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>"
                       "<s:Envelope xmlns:s=\"http://www.w3.org/2003/05/soap-envelope\">";
     if (user && pw) env += wsse_header(*user, *pw, offset);
     env += "<s:Body>" + body + "</s:Body></s:Envelope>";
 
     resp.clear();
-    int fd = tcp_connect(host, port, timeout_ms);
+    int fd = tcp_connect(host, port, timeout_ms, abort);
     if (fd < 0) return 0;
-    char hdr[512];
-    int hl = snprintf(hdr, sizeof hdr,
-                      "POST /onvif/service HTTP/1.1\r\nHost: %s:%d\r\n"
-                      "Content-Type: application/soap+xml; charset=utf-8\r\n"
-                      "Content-Length: %zu\r\nConnection: close\r\n\r\n",
-                      host.c_str(), port, env.size());
-    if (!send_all(fd, hdr, (size_t)hl) || !send_all(fd, env.data(), env.size())) {
+    const std::string hdr = "POST " + path + " HTTP/1.1\r\nHost: " + host + ":" + std::to_string(port) +
+                            "\r\nContent-Type: application/soap+xml; charset=utf-8\r\nContent-Length: " +
+                            std::to_string(env.size()) + "\r\nConnection: close\r\n\r\n";
+    if (!send_all(fd, hdr.data(), hdr.size()) || !send_all(fd, env.data(), env.size())) {
         ::close(fd);
         return 0;
     }
     char buf[8192];
-    for (;;) {
+    size_t want = 0;  // whole answer, once the length is known; not every server closes the connection
+    while (!want || resp.size() < want) {
+        if (poll_abort(fd, POLLIN, timeout_ms, abort) != 1) break;
         ssize_t r = recv(fd, buf, sizeof buf, 0);
         if (r < 0 && errno == EINTR) continue;
         if (r <= 0) break;
         resp.append(buf, (size_t)r);
         if (resp.size() > (4u << 20)) break;
+        const size_t body = want ? 0 : resp.find("\r\n\r\n");
+        if (!want && body != std::string::npos) {
+            for (size_t p = resp.find("\r\n"); p < body; p = resp.find("\r\n", p + 2))
+                if (strncasecmp(resp.c_str() + p + 2, "content-length:", 15) == 0)
+                    want = body + 4 + (size_t)strtoul(resp.c_str() + p + 17, nullptr, 10);
+        }
     }
     ::close(fd);
     int code = 0;
@@ -207,10 +263,10 @@ static int soap_post(const std::string& host, int port, const std::string& body,
     return code;
 }
 
-static long long camera_time_offset(const std::string& host, int port) {
+static long long camera_time_offset(const std::string& host, int port, Abort abort = nullptr) {
     std::string r;
     if (soap_post(host, port, "<GetSystemDateAndTime xmlns=\"http://www.onvif.org/ver10/device/wsdl\"/>", nullptr,
-                  nullptr, 0, r, 3000) != 200)
+                  nullptr, 0, r, 3000, abort) != 200)
         return 0;
     size_t p = r.find("UTCDateTime");
     if (p == std::string::npos) return 0;
@@ -486,6 +542,110 @@ std::vector<Discovered> onvif_discover(int timeout_ms) {
     return out;
 }
 
+// ------------------------------------------------------------------- events
+
+static long long mono_s() {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec;
+}
+
+bool onvif_motion_in(const std::string& r) {
+    // <tt:Data><tt:SimpleItem Name="IsMotion" Value="true"/></tt:Data>; tampering is not motion
+    size_t p = 0;
+    while ((p = r.find("SimpleItem", p)) != std::string::npos) {
+        const std::string n = attr(r, p, "Name"), v = attr(r, p, "Value");
+        p += 10;
+        if (v != "true" && v != "1") continue;
+        if (n == "State" || (n.compare(0, 2, "Is") == 0 && n != "IsTamper")) return true;
+    }
+    return false;
+}
+
+int EventSub::post(const std::string& body, std::string& resp, int timeout_ms, bool event_url) {
+    return soap_post(cam_.host, event_url ? port_ : cam_.onvif_port, body, &cam_.user, &cam_.password, offset_, resp, timeout_ms,
+                     &quit_, event_url ? path_ : "/onvif/service");
+}
+
+static constexpr int kSubscription = 600;  // seconds
+
+EventSub::Result EventSub::open(std::string& err) {
+    close();
+    offset_ = camera_time_offset(cam_.host, cam_.onvif_port, &quit_);
+    std::string r;
+    const int code = post("<CreatePullPointSubscription xmlns=\"http://www.onvif.org/ver10/events/wsdl\"><InitialTerminationTime>PT" +
+                              std::to_string(kSubscription) + "S</InitialTerminationTime></CreatePullPointSubscription>",
+                          r, 5000, false);
+    if (code != 200) {
+        err = describe_failure(code, r);
+        if (code == 0) return Result::Failed;
+        if (code == 401 || r.find("NotAuthorized") != std::string::npos || r.find("FailedAuthentication") != std::string::npos)
+            return Result::LoginFailed;
+        for (const char* t : {"ActionNotSupported", "NotImplemented", "not implemented", "OptionalActionNotImplemented"})
+            if (r.find(t) != std::string::npos) return Result::Unsupported;
+        return code == 404 || code == 405 ? Result::Unsupported : Result::Failed;
+    }
+    // The camera names an address of its own, often on another port. Only the port and the path
+    // are used: the login never goes to a different host.
+    std::string url = xml_text(r, "Address", std::min(r.find("SubscriptionReference"), r.size()));
+    url = trim_xml(url);
+    port_ = cam_.onvif_port;
+    path_ = "/onvif/service";
+    if (url.compare(0, 7, "http://") == 0) {
+        const size_t slash = url.find('/', 7);
+        const std::string hp = url.substr(7, slash == std::string::npos ? std::string::npos : slash - 7);
+        const size_t colon = hp.rfind(':');
+        const std::string host = hp.substr(0, colon == std::string::npos || hp.find(']', colon) != std::string::npos ? std::string::npos : colon);
+        struct in_addr a, b;
+        if (inet_pton(AF_INET, host.c_str(), &a) == 1 && inet_pton(AF_INET, cam_.host.c_str(), &b) == 1 && a.s_addr != b.s_addr) {
+            err = tr("the camera named a foreign address for events");
+            return Result::Failed;
+        }
+        port_ = 80;
+        if (host.size() < hp.size()) port_ = atoi(hp.c_str() + host.size() + 1);
+        if (port_ < 1 || port_ > 65535) port_ = cam_.onvif_port;
+        if (slash != std::string::npos) path_ = url.substr(slash);
+        for (char& c : path_)
+            if ((unsigned char)c <= ' ') c = '_';
+    }
+    open_ = true;
+    renew_at_ = mono_s() + kSubscription / 2;
+    return Result::Ok;
+}
+
+EventSub::Result EventSub::pull(bool& motion, std::string& err) {
+    motion = false;
+    std::string r;
+    if (mono_s() >= renew_at_) {
+        if (post("<Renew xmlns=\"http://docs.oasis-open.org/wsn/b-2\"><TerminationTime>PT" + std::to_string(kSubscription) +
+                     "S</TerminationTime></Renew>",
+                 r, 5000, true) != 200) {
+            // not every camera can renew: subscribe again
+            const Result o = open(err);
+            if (o != Result::Ok) return o;
+        }
+        renew_at_ = mono_s() + kSubscription / 2;
+    }
+    // Tapo cameras ignore the timeout and answer after about 20 s when nothing happens.
+    const int code = post("<PullMessages xmlns=\"http://www.onvif.org/ver10/events/wsdl\"><Timeout>PT10S</Timeout>"
+                          "<MessageLimit>20</MessageLimit></PullMessages>",
+                          r, 35000, true);
+    if (code != 200) {
+        err = describe_failure(code, r);
+        return Result::Failed;
+    }
+    motion = onvif_motion_in(r);
+    return Result::Ok;
+}
+
+void EventSub::close() {
+    if (!open_) return;
+    open_ = false;
+    std::string r;  // cameras allow only a few subscriptions; do not leave this one behind
+    soap_post(cam_.host, port_, "<Unsubscribe xmlns=\"http://docs.oasis-open.org/wsn/b-2\"/>", &cam_.user, &cam_.password, offset_, r,
+              800, nullptr, path_);
+}
+
 // ---------------------------------------------------------------------- PTZ
 
 void Ptz::open(const Camera& cam) {
@@ -494,24 +654,31 @@ void Ptz::open(const Camera& cam) {
     {
         std::lock_guard<std::mutex> lk(mx_);
         quit_ = false;
+        done_ = false;
         has_cmd_ = false;
+        edits_.clear();
+        results_.clear();
+        busy_ = false;
         ok_ = false;
         msg_ = tr("Pan/tilt: connecting…");
-        preset_tokens_.clear();
-        preset_names_.clear();
+        presets_.clear();
     }
     inited_ = false;
     moving_ = false;
     th_ = std::thread(&Ptz::run, this);
 }
 
-void Ptz::close() {
-    if (!th_.joinable()) return;
+void Ptz::request_close() {
     {
         std::lock_guard<std::mutex> lk(mx_);
         quit_ = true;
     }
     cv_.notify_all();
+}
+
+void Ptz::close() {
+    if (!th_.joinable()) return;
+    request_close();
     th_.join();
 }
 
@@ -540,14 +707,66 @@ void Ptz::goto_preset(int index) {
     cv_.notify_all();
 }
 
+void Ptz::push_edit(Cmd c) {
+    if (!th_.joinable()) return;
+    {
+        std::lock_guard<std::mutex> lk(mx_);
+        edits_.push_back(std::move(c));
+        busy_ = true;
+    }
+    cv_.notify_all();
+}
+
+void Ptz::save_preset(const std::string& name) {
+    Cmd c;
+    c.kind = Cmd::Save;
+    c.name = name;
+    push_edit(c);
+}
+
+void Ptz::overwrite_preset(const std::string& token) {
+    Cmd c;
+    c.kind = Cmd::Overwrite;
+    c.token = token;
+    push_edit(c);
+}
+
+void Ptz::rename_preset(const std::string& token, const std::string& name) {
+    Cmd c;
+    c.kind = Cmd::Rename;
+    c.token = token;
+    c.name = name;
+    push_edit(c);
+}
+
+void Ptz::remove_preset(const std::string& token) {
+    Cmd c;
+    c.kind = Cmd::Remove;
+    c.token = token;
+    push_edit(c);
+}
+
+bool Ptz::take_result(std::string& m) {
+    std::lock_guard<std::mutex> lk(mx_);
+    if (results_.empty()) return false;
+    m = results_.front();
+    results_.pop_front();
+    return true;
+}
+
+bool Ptz::busy() {
+    std::lock_guard<std::mutex> lk(mx_);
+    return busy_;
+}
+
 bool Ptz::available() {
     std::lock_guard<std::mutex> lk(mx_);
     return ok_;
 }
 
-std::vector<std::string> Ptz::presets() {
+std::vector<PresetInfo> Ptz::presets() {
     std::lock_guard<std::mutex> lk(mx_);
-    return preset_names_;
+    return presets_;
 }
 
 std::string Ptz::message() {
@@ -561,8 +780,9 @@ void Ptz::set_msg(const std::string& m) {
 }
 
 bool Ptz::call(const std::string& body, std::string& resp, int timeout_ms) {
-    int code = soap_post(cam_.host, cam_.onvif_port, body, &cam_.user, &cam_.password, offset_, resp, timeout_ms);
+    int code = soap_post(cam_.host, cam_.onvif_port, body, &cam_.user, &cam_.password, offset_, resp, timeout_ms, &quit_);
     if (code != 200) {
+        if (quit_) return false;
         set_msg(tr("Pan/tilt: ") + describe_failure(code, resp));
         logf("ONVIF request failed (HTTP %d)", code);
         return false;
@@ -570,8 +790,52 @@ bool Ptz::call(const std::string& body, std::string& resp, int timeout_ms) {
     return true;
 }
 
+static std::string ptz_req(const char* name, const std::string& profile, const std::string& body = "") {
+    return std::string("<") + name + " xmlns=\"http://www.onvif.org/ver20/ptz/wsdl\"><ProfileToken>" + xml_escape(profile) +
+           "</ProfileToken>" + body + "</" + name + ">";
+}
+
+static bool pan_tilt_at(const std::string& r, size_t from, size_t to, float& x, float& y) {
+    const size_t p = r.find("PanTilt ", from);
+    if (p == std::string::npos || p >= to) return false;
+    const std::string sx = attr(r, p, "x"), sy = attr(r, p, "y");
+    if (sx.empty() || sy.empty()) return false;
+    x = parse_float(sx);
+    y = parse_float(sy);
+    return true;
+}
+
+bool Ptz::load_presets(std::vector<PresetInfo>& out) {
+    out.clear();
+    std::string r;
+    if (!call(ptz_req("GetPresets", profile_), r)) return false;
+    size_t p = 0;
+    while ((p = r.find("Preset ", p)) != std::string::npos) {
+        if (p > 0 && (r[p - 1] == ':' || r[p - 1] == '<')) {
+            size_t end = r.find("Preset>", p);
+            if (end == std::string::npos) end = r.size();
+            PresetInfo i;
+            i.token = attr(r, p, "token");
+            const std::string one = r.substr(p, end - p);
+            i.name = xml_unescape(xml_text(one, "Name"));
+            i.has_pos = pan_tilt_at(r, p, end, i.x, i.y);
+            if (!i.token.empty()) {
+                if (i.name.empty()) i.name = tr("Preset ") + i.token;
+                out.push_back(i);
+            }
+        }
+        p += 7;
+    }
+    return true;
+}
+
+bool Ptz::position(float& x, float& y) {
+    std::string r;
+    return call(ptz_req("GetStatus", profile_), r) && pan_tilt_at(r, 0, r.size(), x, y);
+}
+
 bool Ptz::init() {
-    offset_ = camera_time_offset(cam_.host, cam_.onvif_port);
+    offset_ = camera_time_offset(cam_.host, cam_.onvif_port, &quit_);
     std::string r;
     if (!call("<GetProfiles xmlns=\"http://www.onvif.org/ver10/media/wsdl\"/>", r)) return false;
     profile_ = first_profile_token(r);
@@ -584,73 +848,172 @@ bool Ptz::init() {
         set_msg(tr("This camera has no pan/tilt"));
         return true;
     }
-    std::vector<std::string> tokens, names;
-    if (call("<GetPresets xmlns=\"http://www.onvif.org/ver20/ptz/wsdl\"><ProfileToken>" + xml_escape(profile_) +
-                 "</ProfileToken></GetPresets>",
-             r)) {
-        size_t p = 0;
-        while ((p = r.find("Preset ", p)) != std::string::npos) {
-            if (p > 0 && (r[p - 1] == ':' || r[p - 1] == '<')) {
-                std::string tok = attr(r, p, "token");
-                size_t end = 0;
-                std::string name = xml_text(r, "Name", p, &end);
-                if (!tok.empty()) {
-                    tokens.push_back(tok);
-                    names.push_back(name.empty() ? tr("Preset ") + tok : name);
-                }
-            }
-            p += 7;
-        }
-    }
+    std::vector<PresetInfo> list;
+    load_presets(list);
     std::lock_guard<std::mutex> lk(mx_);
     ok_ = true;
     msg_.clear();
-    preset_tokens_ = tokens;
-    preset_names_ = names;
-    logf("pan/tilt ready (%zu presets)", names.size());
+    presets_ = list;
+    logf("pan/tilt ready (%zu presets)", list.size());
     return true;
+}
+
+bool Ptz::pause(int ms) {
+    for (int i = 0; i < ms / 50 && !quit_; i++) usleep(50000);
+    return !quit_;
+}
+
+static bool near(float a, float b) { return a - b < 0.01f && b - a < 0.01f; }
+
+// SetPreset with an existing token also overwrites the stored position with the current one.
+// So: go there first, make sure the camera has arrived, save under the new name, compare.
+void Ptz::rename(const Cmd& c) {
+    auto result = [&](const std::string& m) {
+        std::lock_guard<std::mutex> lk(mx_);
+        results_.push_back(m);
+    };
+    std::vector<PresetInfo> list;
+    const PresetInfo* old = nullptr;
+    if (load_presets(list))
+        for (auto& i : list)
+            if (i.token == c.token) old = &i;
+    float sx = 0, sy = 0, x = 0, y = 0;
+    if (!old || !old->has_pos || !position(sx, sy)) {
+        result(tr("Not renamed: the camera does not report the saved position, so it could not be protected."));
+        return;
+    }
+    const PresetInfo before = *old;
+    std::string r;
+    bool there = call(ptz_req("GotoPreset", profile_, "<PresetToken>" + xml_escape(c.token) + "</PresetToken>"), r);
+    if (there) {
+        // Tapo cameras report the target right away; give the motor the time for the distance
+        float dist = std::max(before.x > sx ? before.x - sx : sx - before.x, before.y > sy ? before.y - sy : sy - before.y);
+        // still under way from an earlier move: the reported start is not where the camera is
+        if (std::chrono::steady_clock::now() - last_move_ < std::chrono::seconds(16)) dist = 2;
+        there = false;
+        if (pause(1500 + (int)(dist * 7000)))
+            for (int i = 0; i < 20 && !there && !quit_; i++) {
+                there = position(x, y) && near(x, before.x) && near(y, before.y);
+                if (!there) pause(500);
+            }
+    }
+    bool ok = false, kept = false;
+    if (there && !quit_) {
+        ok = call(ptz_req("SetPreset", profile_, "<PresetName>" + xml_escape(c.name) + "</PresetName><PresetToken>" + xml_escape(c.token) +
+                                                     "</PresetToken>"),
+                  r);
+        if (ok && load_presets(list))
+            for (auto& i : list)
+                if (i.token == c.token) kept = i.has_pos && near(i.x, before.x) && near(i.y, before.y);
+    }
+    // back to where the user was looking
+    char v[200];
+    snprintf(v, sizeof v, "<Position><PanTilt xmlns=\"http://www.onvif.org/ver10/schema\" x=\"%s\" y=\"%s\"/></Position>",
+             dec(sx, 6).c_str(), dec(sy, 6).c_str());
+    // also when the camera is being closed: do not leave it at the preset
+    soap_post(cam_.host, cam_.onvif_port, ptz_req("AbsoluteMove", profile_, v), &cam_.user, &cam_.password, offset_, r, 2000);
+    last_move_ = std::chrono::steady_clock::now();
+    if (!there) result(tr("Not renamed: the camera did not reach the position."));
+    else if (!ok) result(tr("The camera refused the change."));
+    else if (!kept) result(tr("Renamed, but the saved position could not be confirmed. Please check it."));
+    else result(tr("Position renamed"));
+}
+
+void Ptz::edit(const Cmd& c) {
+    std::string r, done, name = c.name;
+    bool ok = false;
+    const std::string tok = "<PresetToken>" + xml_escape(c.token) + "</PresetToken>";
+    switch (c.kind) {
+        case Cmd::Rename: rename(c); break;
+        case Cmd::Save:
+            ok = call(ptz_req("SetPreset", profile_, "<PresetName>" + xml_escape(name) + "</PresetName>"), r);
+            done = tr("Position saved");
+            break;
+        case Cmd::Overwrite: {
+            {
+                std::lock_guard<std::mutex> lk(mx_);
+                for (auto& i : presets_)
+                    if (i.token == c.token) name = i.name;
+            }
+            ok = call(ptz_req("SetPreset", profile_, "<PresetName>" + xml_escape(name) + "</PresetName>" + tok), r);
+            done = tr("Position updated");
+            break;
+        }
+        default:
+            ok = call(ptz_req("RemovePreset", profile_, tok), r);
+            done = tr("Position deleted");
+            break;
+    }
+    std::vector<PresetInfo> list;
+    const bool fresh = load_presets(list);
+    std::lock_guard<std::mutex> lk(mx_);
+    if (fresh) {
+        presets_ = list;
+        msg_.clear();
+    }
+    if (c.kind != Cmd::Rename) results_.push_back(ok ? done : trs("The camera refused the change."));
 }
 
 void Ptz::run() {
     init();
     for (;;) {
         Cmd c;
+        bool is_edit = false;
         {
             std::unique_lock<std::mutex> lk(mx_);
-            cv_.wait(lk, [&] { return quit_ || has_cmd_; });
+            busy_ = !edits_.empty();
+            cv_.wait(lk, [&] { return quit_ || has_cmd_ || !edits_.empty(); });
             if (quit_) break;
-            c = cmd_;
-            has_cmd_ = false;
+            if (has_cmd_) {
+                c = cmd_;
+                has_cmd_ = false;
+            } else {
+                c = edits_.front();
+                edits_.pop_front();
+                is_edit = busy_ = true;
+            }
         }
-        if (!inited_ && !init()) continue;
-        if (!available()) continue;
-        std::string r, prof = "<ProfileToken>" + xml_escape(profile_) + "</ProfileToken>";
-        char v[160];
+        if ((!inited_ && !init()) || !available()) {
+            if (is_edit) {
+                std::lock_guard<std::mutex> lk(mx_);
+                results_.push_back(tr("Pan/tilt not available"));
+            }
+            continue;
+        }
+        if (is_edit) {
+            edit(c);
+            continue;
+        }
+        std::string r;
         switch (c.kind) {
             case Cmd::Move:
-                snprintf(v, sizeof v, "<PanTilt xmlns=\"http://www.onvif.org/ver10/schema\" x=\"%.2f\" y=\"%.2f\"/>",
-                         c.x, c.y);
-                if (call("<ContinuousMove xmlns=\"http://www.onvif.org/ver20/ptz/wsdl\">" + prof + "<Velocity>" + v +
-                             "</Velocity></ContinuousMove>",
-                         r))
-                    moving_ = true;
+                last_move_ = std::chrono::steady_clock::now();
+                moving_ = true;  // before the call: it may reach the camera even if the answer does not reach us
+                call(ptz_req("ContinuousMove", profile_,
+                             "<Velocity><PanTilt xmlns=\"http://www.onvif.org/ver10/schema\" x=\"" + dec(c.x, 2) + "\" y=\"" +
+                                 dec(c.y, 2) + "\"/></Velocity>"),
+                     r);
                 break;
             case Cmd::Stop:
-                call("<Stop xmlns=\"http://www.onvif.org/ver20/ptz/wsdl\">" + prof +
-                         "<PanTilt>true</PanTilt><Zoom>false</Zoom></Stop>",
-                     r);
-                moving_ = false;
+                last_move_ = std::chrono::steady_clock::now();
+                // while it has not worked, moving_ stays set and the thread tries again when it ends
+                for (int i = 0; i < 3 && !quit_; i++) {
+                    if (call(ptz_req("Stop", profile_, "<PanTilt>true</PanTilt><Zoom>false</Zoom>"), r)) {
+                        moving_ = false;
+                        break;
+                    }
+                    std::unique_lock<std::mutex> lk(mx_);
+                    if (cv_.wait_for(lk, std::chrono::milliseconds(300), [&] { return quit_ || has_cmd_; })) break;
+                }
                 break;
             case Cmd::Preset: {
                 std::string tok;
                 {
                     std::lock_guard<std::mutex> lk(mx_);
-                    if (c.index >= 0 && c.index < (int)preset_tokens_.size()) tok = preset_tokens_[c.index];
+                    if (c.index >= 0 && c.index < (int)presets_.size()) tok = presets_[c.index].token;
                 }
-                if (!tok.empty())
-                    call("<GotoPreset xmlns=\"http://www.onvif.org/ver20/ptz/wsdl\">" + prof + "<PresetToken>" +
-                             xml_escape(tok) + "</PresetToken></GotoPreset>",
-                         r);
+                last_move_ = std::chrono::steady_clock::now();
+                if (!tok.empty()) call(ptz_req("GotoPreset", profile_, "<PresetToken>" + xml_escape(tok) + "</PresetToken>"), r);
                 break;
             }
             default: break;
@@ -658,8 +1021,8 @@ void Ptz::run() {
     }
     if (moving_ && inited_) {  // never leave the camera spinning
         std::string r;
-        call("<Stop xmlns=\"http://www.onvif.org/ver20/ptz/wsdl\"><ProfileToken>" + xml_escape(profile_) +
-                 "</ProfileToken><PanTilt>true</PanTilt><Zoom>false</Zoom></Stop>",
-             r, 2000);
+        soap_post(cam_.host, cam_.onvif_port, ptz_req("Stop", profile_, "<PanTilt>true</PanTilt><Zoom>false</Zoom>"), &cam_.user,
+                  &cam_.password, offset_, r, 2000);
     }
+    done_ = true;
 }

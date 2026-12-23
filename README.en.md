@@ -10,8 +10,8 @@ It ships as a **single file**: there is nothing to install and no dependencies. 
 practically any current 64-bit Linux desktop, for example Ubuntu 20.04+, Zorin OS 16+,
 Linux Mint 20+, Debian 11+ and Fedora 32+.
 
-Current version: **0.2.1**. See the [changelog](CHANGELOG.md) for what is new: a modern
-new interface, automatic updates and a much faster start.
+Current version: **0.4.0**. New in this version: straightening a tilted picture, filters and
+effects, a grid view, a mini window, motion notifications and a gallery. All changes are listed in the [changelog](CHANGELOG.md#english).
 
 The user interface is in German by default. Switch it under **Einstellungen > Sprache >
 English**, or start the program with `--lang en`.
@@ -71,9 +71,21 @@ Next time there is nothing to enter, because the program remembers your cameras.
 - **Move the camera:** hold the **arrow keys** or use the pad in the bottom right corner.
   Hold **Shift** to move faster.
 - **Fullscreen:** double-click the picture or press **F**. **Esc** brings you back.
+- **Zoom:** turn the **mouse wheel** over the picture. Drag with the left mouse button to move
+  the view; key **0** shows the whole picture again.
+- **Magnifier:** key **L** or the magnifier button in the toolbar, or hold the right mouse
+  button. The mouse wheel then changes the magnification.
 - **Snapshot:** press **P** or use the snapshot button in the toolbar.
 - **Recording:** press **V**. Snapshots and videos are saved in `Videos/Tapo Desktop` in
   your home folder.
+- **Straighten and improve the picture:** press **E** to open "Adjust picture". **Automatic**
+  levels a tilted picture. If that does not fit, choose **Draw line** and drag along an edge
+  that should be horizontal or vertical. Filters, sliders and effects are below.
+- **Several cameras at once:** press **G**. Click to select a camera, double-click to open it large.
+- **Mini window:** press **T** for a small always-on-top window with just the picture.
+- **Presets:** the **+** in the control pad stores the current view in the camera. Right-click a
+  preset to rename, replace or delete it.
+- **Gallery:** press **B** to see your snapshots and recordings.
 - **Sound:** press **M**.
 - **Stream info:** press **I** to show or hide technical details about the running stream.
 - **Settings:** press **F2** or use the gear icon in the toolbar.
@@ -129,6 +141,28 @@ takes to use the new version.
 - **Pan / tilt** over ONVIF, for example on the C200, C210, C220 and C500: use the keys or
   the on-screen pad, with Shift for full speed. **Presets** you saved in the Tapo app are
   recalled with keys 1–8.
+- **Straightening** (new in 0.4.0): automatic, by drawing a line or by hand up to ±45°, plus
+  quarter turns and mirroring. Stored per camera.
+- **Filters and effects** (new in 0.4.0): presets Clear, Night, Haze and Vivid, automatic
+  contrast, sliders for brightness, contrast, shadows, local contrast, sharpness, noise reduction,
+  saturation and color temperature. Effects: grayscale, sepia, negative, night vision and heat map
+  (a coloring, not a temperature measurement). Snapshots show the edited picture (can be turned
+  off); recordings always contain the camera's original.
+- **Grid view** (new in 0.4.0): several cameras at once in SD, up to 3×3 per page.
+- **Mini window** (new in 0.4.0) that stays on top.
+- **Motion notifications and clips** (new in 0.4.0, off by default): when the camera reports motion
+  you get a desktop notification and, if you like, a clip including the seconds before. Turn it on
+  per camera under **Settings > Motion**. Detection must be enabled in the Tapo app and this
+  program must be running. When the storage limit is reached (10 GB by default), the **oldest motion
+  clips are deleted**; snapshots and your own recordings stay.
+- **Gallery** (new in 0.4.0) for snapshots, recordings and clips. Deleting moves files to the trash.
+- **Managing presets** (new in 0.4.0): save, rename, replace and delete. Renaming makes the camera
+  move to the preset and back.
+- **Decoding on the graphics card** (new in 0.4.0, off by default) through VAAPI for Intel and AMD.
+  The CPU takes over if it fails.
+- **Digital zoom** (new in 0.3.0) up to 8× at the mouse pointer; drag to move the view.
+- **Mouse magnifier** (new in 0.3.0): a round lens at the pointer, 1.5× to 8×. Snapshots and
+  recordings always contain the whole picture, regardless of zoom and magnifier.
 - **Auto-discovery** through ONVIF WS-Discovery. When multicast is blocked, the app also
   scans the local /24 network for the ONVIF port.
 - **Multiple cameras**, stored locally.
@@ -163,6 +197,10 @@ takes to use the new version.
 | Mouse wheel | zoom at the mouse pointer |
 | + / − / 0 | zoom in / out / whole picture |
 | Drag (zoomed in) | move the picture |
+| E | adjust picture: straighten, filters, effects |
+| G | grid view on / off |
+| T | mini window on / off |
+| B | gallery |
 | L / hold right mouse button | magnifier at the mouse pointer (mouse wheel = magnification) |
 | C | manage cameras |
 | F2 | settings |
@@ -178,6 +216,7 @@ While a dialog is open, most keys are inactive; only Esc, F1, F11 and Ctrl+Q sti
 --config FILE      use this configuration file
 --portable         keep the configuration next to the executable (tapo-desktop.ini)
 --camera N         start with camera N (1 = first)
+--grid             start with the grid view
 --fullscreen       start in fullscreen
 --lang de|en       user interface language (default: German)
 --no-update        do not look for a new version at startup
@@ -192,9 +231,13 @@ While a dialog is open, most keys are inactive; only Esc, F1, F11 and Ctrl+Q sti
 |---|---|
 | Cameras and settings | `~/.config/tapo-desktop/config.ini` (file mode 0600) |
 | Portable mode | `tapo-desktop.ini` next to the executable. It is used automatically if it exists. |
-| Snapshots and recordings | `~/Videos/Tapo Desktop/` (configurable) |
+| Snapshots and recordings | `~/Videos/Tapo Desktop/` (configurable), motion clips in the subfolder `Bewegung` |
+| Passwords, if you like | your desktop's keyring |
 
-Camera passwords are stored **in plain text** in that file, readable only by your user. The
+Camera passwords are stored **in plain text** in that file, readable only by your user. If your
+desktop has a keyring (GNOME Keyring, KWallet), the app asks once whether to move them there. You
+can change that at any time under **Settings > General**. Version 0.3.0 and older cannot read
+passwords from the keyring, so turn it off first if you want to go back. The
 app never connects to anything except the cameras you add. There is no cloud and no telemetry. The
 only other connection is the update check at GitHub (at most once a day; turn it off under
 **Settings > Updates** or with `--no-update`).
@@ -215,7 +258,7 @@ runtime, as every desktop provides them.
 ```
 
 Requirements: a Debian/Ubuntu-based host (it uses `apt-get download` to fetch header
-packages), `curl`, `cmake`, `make` and a C compiler for building nasm. The first build takes
+packages), `curl`, `cmake`, `make`, `pkg-config` and a C compiler for building nasm. The first build takes
 a few minutes. GitHub Actions builds a release automatically for every `v*` tag.
 
 **Adding a language:** add a translation table to `src/i18n.cpp` and register the

@@ -10,8 +10,8 @@ Das Programm ist **eine einzige Datei**: Es muss nichts installiert werden, und 
 Abhängigkeiten. Es läuft auf praktisch jedem aktuellen 64-Bit-Linux-Desktop, zum Beispiel
 Ubuntu 20.04+, Zorin OS 16+, Linux Mint 20+, Debian 11+ und Fedora 32+.
 
-Aktuelle Version: **0.2.1**. Was neu ist, steht im [Änderungsprotokoll](CHANGELOG.md): eine
-neue, moderne Oberfläche, automatische Updates und ein deutlich schnellerer Start.
+Aktuelle Version: **0.4.0**. Neu sind das Ausrichten schiefer Bilder, Filter und Effekte, die
+Rasteransicht, das Mini-Fenster, Bewegungsmeldungen und die Galerie. Alle Änderungen stehen im [Änderungsprotokoll](CHANGELOG.md).
 
 ## Schritt für Schritt: So kommst du zum Kamerabild
 
@@ -72,6 +72,19 @@ Kameras.
 - **Kamera bewegen:** Halte die **Pfeiltasten** gedrückt oder benutze das Steuerkreuz unten
   rechts im Bild. Mit gedrückter **Umschalttaste** geht es schneller.
 - **Vollbild:** Doppelklick ins Bild oder Taste **F**. Mit **Esc** geht es zurück.
+- **Zoomen:** Drehe das **Mausrad** über dem Bild. Den Ausschnitt verschiebst du mit gedrückter
+  linker Maustaste, Taste **0** zeigt wieder das ganze Bild.
+- **Lupe:** Taste **L** oder den Lupen-Knopf in der Leiste, oder halte die rechte Maustaste
+  gedrückt. Das Mausrad ändert dabei die Vergrößerung.
+- **Bild ausrichten und verbessern:** Taste **E** öffnet „Bild anpassen“. **Automatisch** stellt
+  ein schiefes Bild gerade. Passt das nicht, wähle **Linie ziehen** und ziehe eine Linie entlang
+  einer Kante, die waagerecht oder senkrecht sein soll. Darunter liegen Filter, Regler und Effekte.
+- **Mehrere Kameras zugleich:** Taste **G**. Ein Klick wählt eine Kamera, ein Doppelklick öffnet
+  sie groß.
+- **Mini-Fenster:** Taste **T** zeigt nur das Bild in einem kleinen Fenster im Vordergrund.
+- **Positionen:** Das **+** im Steuerfeld speichert die aktuelle Blickrichtung in der Kamera. Ein
+  Rechtsklick auf eine Position benennt sie um, ersetzt oder löscht sie.
+- **Galerie:** Taste **B** zeigt deine Fotos und Aufnahmen.
 - **Foto:** Taste **P** oder Knopf „Foto“ in der Leiste.
 - **Aufnahme:** Taste **V** oder Knopf „Aufnahme“. Fotos und Videos landen in
   `Videos/Tapo Desktop` in deinem persönlichen Ordner.
@@ -133,6 +146,28 @@ eine da, lädt es die Datei herunter, prüft sie anhand der Prüfsumme (SHA-256,
 - **Schwenken und Neigen** über ONVIF, zum Beispiel bei C200, C210, C220 und C500: Tasten
   oder Steuerkreuz, Umschalttaste für volle Geschwindigkeit. In der Tapo-App gespeicherte
   **Positionen** rufst du mit den Tasten 1–8 auf.
+- **Bild ausrichten** (neu in 0.4.0): automatisch, mit einer Linie oder von Hand bis ±45°, dazu
+  Vierteldrehungen und Spiegeln. Gilt je Kamera und bleibt gespeichert.
+- **Filter und Effekte** (neu in 0.4.0): Vorlagen Klar, Nacht, Dunst und Kräftig, automatischer
+  Kontrast, Regler für Helligkeit, Kontrast, Schatten, lokalen Kontrast, Schärfe, Rauschminderung,
+  Sättigung und Farbtemperatur. Effekte: Graustufen, Sepia, Negativ, Nachtsicht und Wärmebild
+  (eine Einfärbung, keine Temperaturmessung). Fotos zeigen das bearbeitete Bild (abschaltbar),
+  Aufnahmen enthalten immer das Original der Kamera.
+- **Rasteransicht** (neu in 0.4.0): mehrere Kameras gleichzeitig in SD, bis 3×3 je Seite.
+- **Mini-Fenster** (neu in 0.4.0), das im Vordergrund bleibt.
+- **Bewegungsmeldungen und Clips** (neu in 0.4.0, ab Werk aus): Meldet die Kamera Bewegung, kommt
+  eine Desktop-Benachrichtigung, auf Wunsch mit einem Clip samt Vorlauf. Einschalten je Kamera
+  unter **Einstellungen → Bewegung**. Die Erkennung muss in der Tapo-App an sein, und dieses
+  Programm muss laufen. Ist das Speicherlimit erreicht (Standard 10 GB), werden die **ältesten
+  Bewegungsclips gelöscht**; Fotos und eigene Aufnahmen bleiben.
+- **Galerie** (neu in 0.4.0) für Fotos, Aufnahmen und Clips. Löschen verschiebt in den Papierkorb.
+- **Positionen verwalten** (neu in 0.4.0): speichern, umbenennen, ersetzen und löschen. Beim
+  Umbenennen fährt die Kamera kurz zu der Position und zurück.
+- **Dekodieren auf der Grafikkarte** (neu in 0.4.0, ab Werk aus) über VAAPI für Intel und AMD.
+  Klappt es nicht, übernimmt der Prozessor.
+- **Digitaler Zoom** (neu in 0.3.0) bis 8× an der Mausposition, mit verschiebbarem Ausschnitt.
+- **Maus-Lupe** (neu in 0.3.0): eine runde Lupe am Mauszeiger, 1,5× bis 8×. Fotos und
+  Aufnahmen enthalten trotz Zoom und Lupe immer das ganze Bild.
 - **Automatische Suche** per ONVIF WS-Discovery. Ist Multicast blockiert, wird zusätzlich
   das lokale /24-Netz nach dem ONVIF-Port durchsucht.
 - **Mehrere Kameras**, lokal gespeichert.
@@ -169,6 +204,10 @@ eine da, lädt es die Datei herunter, prüft sie anhand der Prüfsumme (SHA-256,
 | Mausrad | an der Mausposition zoomen |
 | + / − / 0 | hineinzoomen / herauszoomen / ganzes Bild |
 | Ziehen (gezoomt) | Bildausschnitt verschieben |
+| E | Bild anpassen: ausrichten, Filter, Effekte |
+| G | Rasteransicht ein / aus |
+| T | Mini-Fenster ein / aus |
+| B | Galerie |
 | L / rechte Maustaste halten | Lupe am Mauszeiger (Mausrad = Vergrößerung) |
 | C | Kameras verwalten |
 | F2 | Einstellungen |
@@ -184,6 +223,7 @@ Bei geöffnetem Dialog wirken die meisten Tasten nicht, nur Esc, F1, F11 und Str
 --config DATEI     diese Konfigurationsdatei verwenden
 --portable         Konfiguration neben der Programmdatei speichern (tapo-desktop.ini)
 --camera N         mit Kamera N starten (1 = erste)
+--grid             mit der Rasteransicht starten
 --fullscreen       im Vollbild starten
 --lang de|en       Sprache der Oberfläche (Standard: Deutsch)
 --no-update        beim Start nicht nach einer neuen Version suchen
@@ -198,10 +238,14 @@ Bei geöffnetem Dialog wirken die meisten Tasten nicht, nur Esc, F1, F11 und Str
 |---|---|
 | Kameras und Einstellungen | `~/.config/tapo-desktop/config.ini` (Dateirechte 0600) |
 | Portabler Modus | `tapo-desktop.ini` neben der Programmdatei. Wird automatisch verwendet, wenn die Datei existiert. |
-| Fotos und Aufnahmen | `~/Videos/Tapo Desktop/` (änderbar) |
+| Fotos und Aufnahmen | `~/Videos/Tapo Desktop/` (änderbar), Bewegungsclips im Unterordner `Bewegung` |
+| Passwörter, wenn gewünscht | Schlüsselbund des Desktops |
 
 Die Kamera-Passwörter stehen **im Klartext** in dieser Datei, lesbar nur für deinen
-Benutzer. Das Programm verbindet sich ausschließlich mit den Kameras, die du hinzufügst.
+Benutzer. Hat dein Desktop einen Schlüsselbund (GNOME-Schlüsselbund, KWallet), fragt das Programm
+einmal, ob es sie dorthin verschieben soll. Umschalten kannst du das jederzeit unter
+**Einstellungen → Allgemein**. Version 0.3.0 und älter kann Passwörter aus dem Schlüsselbund nicht
+lesen; schalte ihn also vorher aus, falls du zurückwechseln willst. Das Programm verbindet sich ausschließlich mit den Kameras, die du hinzufügst.
 Es gibt keine Cloud und keine Telemetrie. Die einzige weitere Verbindung ist die
 Update-Prüfung bei GitHub (höchstens einmal am Tag, abschaltbar unter **Einstellungen →
 Updates** oder mit `--no-update`).
@@ -223,7 +267,7 @@ Laufzeit; sie sind auf jedem Desktop vorhanden.
 ```
 
 Voraussetzungen: ein Debian- oder Ubuntu-basiertes System (für `apt-get download` der
-Header-Pakete), `curl`, `cmake`, `make` und ein C-Compiler für nasm. Der erste Build dauert
+Header-Pakete), `curl`, `cmake`, `make`, `pkg-config` und ein C-Compiler für nasm. Der erste Build dauert
 ein paar Minuten. Releases baut GitHub Actions automatisch bei jedem Tag `v*`.
 
 **Neue Sprache hinzufügen:** in `src/i18n.cpp` eine Übersetzungstabelle anlegen und die

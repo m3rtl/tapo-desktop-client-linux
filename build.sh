@@ -7,7 +7,7 @@
 # At runtime SDL loads X11 / OpenGL / PulseAudio (PipeWire) / ALSA dynamically –
 # these are present on every Linux desktop.
 #
-# Requirements for building: bash, curl, tar, xz, make, cmake, a host C compiler (for nasm),
+# Requirements for building: bash, curl, tar, xz, make, cmake, pkg-config, a host C compiler (for nasm),
 # and apt-get (Debian/Ubuntu-based host) to fetch the X11/Pulse/ALSA header packages.
 set -euo pipefail
 
@@ -84,14 +84,14 @@ if [ ! -x "$TOOLS/bin/nasm" ]; then
 fi
 
 # ------------------------------------------- X11 / PulseAudio / ALSA headers (no libs linked)
-HDR_STAMP=2
+HDR_STAMP=3
 if [ "$(cat "$HDR/.done" 2>/dev/null)" != "$HDR_STAMP" ]; then
     rm -rf "$HDR" "$WORK/debs" "$PREFIX/lib/libSDL2.a" "$OBJ/sdl" && mkdir -p "$HDR"
     echo ">> fetching header packages"
     mkdir -p "$WORK/debs" && cd "$WORK/debs"
     apt-get download libx11-dev x11proto-dev libxext-dev libxrandr-dev libxrender-dev libxcursor-dev \
         libxi-dev libxfixes-dev libxss-dev libpulse-dev libasound2-dev libgl-dev libglx-dev libegl-dev \
-        libgles-dev mesa-common-dev >/dev/null
+        libgles-dev mesa-common-dev libva-dev >/dev/null
     for d in *.deb; do dpkg-deb -x "$d" "$HDR"; done
     # SDL derives the runtime sonames from the .so symlinks – point them at the real host libraries
     LIBDIR="$HDR/usr/lib/x86_64-linux-gnu"
@@ -145,30 +145,51 @@ if [ ! -f "$PREFIX/lib/libSDL2.a" ]; then
     cmake --install "$OBJ/sdl" >/dev/null
 fi
 
+# -------------------------------------------------------------------- libva (loaded at run time)
+# FFmpeg wants to link libva. It gets our forwarding shim instead, so that the binary neither
+# links nor requires libva (see src/vaapi_shim.c).
+VASHIM="$WORK/vashim"
+mkdir -p "$VASHIM/include"
+ln -sfn "$HDR/usr/include/va" "$VASHIM/include/va"
+zcc -O2 -fPIC -Wall -I"$VASHIM/include" -c "$ROOT/src/vaapi_shim.c" -o "$VASHIM/vaapi_shim.o"
+rm -f "$VASHIM/libva_shim.a" && zar rcs "$VASHIM/libva_shim.a" "$VASHIM/vaapi_shim.o"
+for lib in libva libva-drm; do
+    printf 'Name: %s\nDescription: run-time loader\nVersion: 1.20.0\nCflags: -I%s/include\nLibs: -L%s -lva_shim -ldl -lpthread\n' \
+        "$lib" "$VASHIM" "$VASHIM" > "$VASHIM/$lib.pc"
+done
+
 # ------------------------------------------------------------------------- FFmpeg
-if [ ! -f "$PREFIX/lib/libavformat.a" ]; then
+FF_STAMP=2  # raise after changing the options below
+if [ ! -f "$PREFIX/lib/libavformat.a" ] || [ "$(cat "$PREFIX/.ffmpeg" 2>/dev/null)" != "$FF_STAMP" ]; then
     echo ">> building FFmpeg (minimal)"
+    rm -rf "$OBJ/ffmpeg" "$WORK/ffstage"
     mkdir -p "$OBJ/ffmpeg" && cd "$OBJ/ffmpeg"
     # neutral --prefix: FFmpeg embeds its configure line in the library
+    PKG_CONFIG_PATH="" PKG_CONFIG_LIBDIR="$VASHIM" \
     "$SRC/ffmpeg-$FFMPEG_VER/configure" --prefix=/usr/local \
-        --cc=zcc --cxx=zc++ --ar=zar --ranlib=zranlib --x86asmexe=nasm \
+        --cc=zcc --cxx=zc++ --ar=zar --ranlib=zranlib --x86asmexe=nasm --pkg-config=pkg-config \
         --enable-static --disable-shared --enable-pic --enable-pthreads \
         --disable-autodetect --disable-programs --disable-doc --disable-debug \
         --disable-avdevice --disable-avfilter --disable-swresample \
         --disable-everything \
         --enable-protocol=tcp,udp,rtp,file \
-        --enable-demuxer=rtsp,sdp,rtp \
-        --enable-decoder=h264,hevc,pcm_alaw,pcm_mulaw \
+        --enable-demuxer=rtsp,sdp,rtp,matroska \
+        --enable-decoder=h264,hevc,pcm_alaw,pcm_mulaw,mjpeg \
         --enable-parser=h264,hevc \
         --enable-encoder=mjpeg \
         --enable-muxer=matroska \
+        --enable-vaapi --enable-hwaccel=h264_vaapi,hevc_vaapi \
         > "$OBJ/ffmpeg-configure.log"
+    for def in CONFIG_H264_VAAPI_HWACCEL CONFIG_HEVC_VAAPI_HWACCEL; do
+        grep -q "define $def 1" config_components.h || { echo "!! FFmpeg configure: $def missing (see $OBJ/ffmpeg/ffbuild/config.log)" >&2; exit 1; }
+    done
     # zig's glibc stubs still export sysctl(), but <sys/sysctl.h> is gone since glibc 2.32
     sed -i 's/^#define HAVE_SYSCTL 1/#define HAVE_SYSCTL 0/' config.h
     make -j"$JOBS" >/dev/null
     make install DESTDIR="$WORK/ffstage" >/dev/null
     cp -a "$WORK/ffstage/usr/local/include/." "$PREFIX/include/"
     cp -a "$WORK/ffstage/usr/local/lib/"*.a "$PREFIX/lib/"
+    echo "$FF_STAMP" > "$PREFIX/.ffmpeg"
 fi
 
 # ------------------------------------------------------------------- tapo-desktop
@@ -178,11 +199,13 @@ cd "$ROOT"
 zc++ -std=c++17 -O2 -DNDEBUG -Wall -Wno-unused-function \
     -I"$PREFIX/include" -I"$PREFIX/include/SDL2" -I"$IMGUI" -I"$IMGUI/backends" -idirafter "$HDR/usr/include" \
     src/main.cpp src/player.cpp src/onvif.cpp src/config.cpp src/i18n.cpp src/updater.cpp src/ui_kit.cpp \
+    src/picture.cpp src/clip.cpp src/motion.cpp src/keyring.cpp src/desktop.cpp \
+    src/views.cpp src/mini.cpp src/ui_image.cpp src/gallery.cpp src/background.cpp \
     "$IMGUI/imgui.cpp" "$IMGUI/imgui_draw.cpp" "$IMGUI/imgui_tables.cpp" "$IMGUI/imgui_widgets.cpp" \
     "$IMGUI/backends/imgui_impl_sdl2.cpp" "$IMGUI/backends/imgui_impl_sdlrenderer2.cpp" \
     "$IMGUI/misc/cpp/imgui_stdlib.cpp" \
     "$PREFIX/lib/libavformat.a" "$PREFIX/lib/libavcodec.a" "$PREFIX/lib/libswscale.a" \
-    "$PREFIX/lib/libavutil.a" "$PREFIX/lib/libSDL2.a" \
+    "$PREFIX/lib/libavutil.a" "$VASHIM/libva_shim.a" "$PREFIX/lib/libSDL2.a" \
     -lm -lpthread -ldl -lrt -s \
     -o dist/tapo-desktop
 

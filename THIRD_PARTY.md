@@ -12,3 +12,6 @@ The release binary statically links the following libraries:
 FFmpeg is built without any GPL or non-free components (see the `configure` line in
 `build.sh`). In line with the LGPL, `build.sh` lets you rebuild and relink the
 application against a modified FFmpeg.
+
+libva (MIT), libsecret (LGPL-2.1-or-later) and libdbus (AFL-2.1 or GPL-2.0-or-later) are not
+part of the binary. If they are installed, the program loads them at runtime.
