@@ -10,8 +10,8 @@ It ships as a **single file**: there is nothing to install and no dependencies. 
 practically any current 64-bit Linux desktop, for example Ubuntu 20.04+, Zorin OS 16+,
 Linux Mint 20+, Debian 11+ and Fedora 32+.
 
-Current version: **0.4.0**. New in this version: straightening a tilted picture, filters and
-effects, a grid view, a mini window, motion notifications and a gallery. All changes are listed in the [changelog](CHANGELOG.md#english).
+Current version: **0.5.0**. New in this version: detection of people and animals, automatic zoom,
+quiet hours and start at login. See the [changelog](CHANGELOG.md#english) for all changes.
 
 The user interface is in German by default. Switch it under **Einstellungen > Sprache >
 English**, or start the program with `--lang en`.
@@ -85,6 +85,7 @@ Next time there is nothing to enter, because the program remembers your cameras.
 - **Mini window:** press **T** for a small always-on-top window with just the picture.
 - **Presets:** the **+** in the control pad stores the current view in the camera. Right-click a
   preset to rename, replace or delete it.
+- **Detect people and animals:** key **K**. With **Z** the zoom follows them automatically.
 - **Gallery:** press **B** to see your snapshots and recordings.
 - **Sound:** press **M**.
 - **Stream info:** press **I** to show or hide technical details about the running stream.
@@ -150,11 +151,20 @@ takes to use the new version.
   off); recordings always contain the camera's original.
 - **Grid view** (new in 0.4.0): several cameras at once in SD, up to 3×3 per page.
 - **Mini window** (new in 0.4.0) that stays on top.
-- **Motion notifications and clips** (new in 0.4.0, off by default): when the camera reports motion
-  you get a desktop notification and, if you like, a clip including the seconds before. Turn it on
-  per camera under **Settings > Motion**. Detection must be enabled in the Tapo app and this
-  program must be running. When the storage limit is reached (10 GB by default), the **oldest motion
-  clips are deleted**; snapshots and your own recordings stay.
+- **Detection of people and animals** (new in 0.5.0, off by default): key **K** switches it on for the
+  displayed camera. Pictures are examined on your computer only. With a still picture this takes hardly any
+  processor time, with movement up to half of one core on a fast machine. Person, cat, dog and bird are
+  named, anything else is called "animal". Small animals such as rabbits, guinea pigs and hedgehogs count once
+  they move; another moving object may then be taken for an animal (switch off with **Small animals too**).
+  When something small or distant moves, the program takes an enlarged second look there. Like all image
+  recognition it is wrong now and then, above all in the dark; do not rely on it as an alarm system.
+- **Notifications and clips** (off by default): a desktop notification, optionally with a picture and with a
+  clip including pre-roll. Enable them per camera under **Settings > Detection**. With detection on, only
+  people and animals count (can be changed). Without it, any motion that the camera reports counts; motion
+  detection must then be enabled in the Tapo app. This program must be running, most easily with **Settings >
+  General > Start at login**. Quiet hours without notifications can be set. When the storage limit is reached
+  (10 GB by default), the **oldest motion clips are deleted**; snapshots and your own recordings stay.
+- **Automatic zoom** (new in 0.5.0): key **Z**, the picture follows people and animals.
 - **Gallery** (new in 0.4.0) for snapshots, recordings and clips. Deleting moves files to the trash.
 - **Managing presets** (new in 0.4.0): save, rename, replace and delete. Renaming makes the camera
   move to the preset and back.
@@ -198,6 +208,8 @@ takes to use the new version.
 | + / − / 0 | zoom in / out / whole picture |
 | Drag (zoomed in) | move the picture |
 | E | adjust picture: straighten, filters, effects |
+| K | detect people and animals on / off |
+| Z | automatic zoom to people and animals on / off |
 | G | grid view on / off |
 | T | mini window on / off |
 | B | gallery |
@@ -218,6 +230,7 @@ While a dialog is open, most keys are inactive; only Esc, F1, F11 and Ctrl+Q sti
 --camera N         start with camera N (1 = first)
 --grid             start with the grid view
 --fullscreen       start in fullscreen
+--minimized        start in the background
 --lang de|en       user interface language (default: German)
 --no-update        do not look for a new version at startup
 --install-desktop  add a menu entry for the current user
@@ -249,7 +262,7 @@ there. See [config.example.ini](config.example.ini) for an example.
 ## Building
 
 The release binary is built with [Zig](https://ziglang.org) as a C/C++ cross-compiler
-targeting glibc 2.31. FFmpeg (only RTSP, H.264/H.265, G.711, MJPEG and Matroska), SDL2 and
+targeting glibc 2.31. FFmpeg (only RTSP, H.264/H.265, G.711, MJPEG and Matroska), ncnn, SDL2 and
 Dear ImGui are linked statically. SDL loads X11, OpenGL, PulseAudio/PipeWire and ALSA at
 runtime, as every desktop provides them.
 

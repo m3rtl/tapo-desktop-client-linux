@@ -28,7 +28,7 @@ unsigned take_redraw();  // returns the smallest request since the last call (UI
 enum class Icon {
     Play, Record, Stop, Photo, Speaker, SpeakerOff, Gear, Fullscreen, Windowed, Videocam, Move, Info, Help,
     Search, Plus, Check, Warning, Error, Close, Download, Refresh, ChevronDown, Magnifier,
-    Grid, Mini, Gallery, Sliders, More, Trash, Folder, TurnRight, TurnLeft, MirrorH, MirrorV, Motion, Back,
+    Grid, Mini, Gallery, Sliders, More, Trash, Folder, TurnRight, TurnLeft, MirrorH, MirrorV, Motion, Back, Person, Paw, Target,
 };
 void draw_icon(ImDrawList* dl, Icon ic, ImVec2 center, float size, ImU32 col);
 void icon(Icon ic, const ImVec4& col, float size = 0);  // as a layout item, aligned with text

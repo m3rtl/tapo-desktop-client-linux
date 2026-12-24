@@ -4,7 +4,6 @@
 
 #include <algorithm>
 #include <condition_variable>
-#include <ctime>
 #include <deque>
 #include <map>
 
@@ -33,22 +32,7 @@ void sync_watches() {
 }
 
 static void motion_poll() {
-    for (auto& w : A.watches) {
-        if (!w->take_event()) continue;
-        const Camera* c = cam_by_id(w->cam_id());
-        if (!c || !c->motion_notify) continue;
-        const Uint32 now = SDL_GetTicks();
-        auto last = std::find_if(A.last_notice.begin(), A.last_notice.end(), [&](auto& n) { return n.first == c->id; });
-        if (last != A.last_notice.end() && now - last->second < (Uint32)A.store.set.motion_gap * 1000) continue;
-        if (last == A.last_notice.end()) A.last_notice.push_back({c->id, now});
-        else last->second = now;
-        const time_t t = time(nullptr);
-        struct tm tm;
-        localtime_r(&t, &tm);
-        char ts[16];
-        strftime(ts, sizeof ts, "%H:%M:%S", &tm);
-        A.notifier.send(c->name, trs("Motion detected at ") + ts, c->id);
-    }
+    detect_poll();
     // streams that have to stand in for a refused recording connection
     for (auto& v : A.views) {
         MotionWatch* w = watch_of(v->id);
@@ -240,7 +224,7 @@ static void secrets_poll() {
                     c->password = d.job.pw;
                     c->pw_missing = false;
                     g_errors.erase(c->id);
-                    if (view_of(c->id)) sync_views();
+                    sync_views();
                     if (cur_cam() == c) open_camera(A.cur);
                     sync_watches();
                 } else {

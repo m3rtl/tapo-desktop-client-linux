@@ -10,8 +10,8 @@ Das Programm ist **eine einzige Datei**: Es muss nichts installiert werden, und 
 Abhängigkeiten. Es läuft auf praktisch jedem aktuellen 64-Bit-Linux-Desktop, zum Beispiel
 Ubuntu 20.04+, Zorin OS 16+, Linux Mint 20+, Debian 11+ und Fedora 32+.
 
-Aktuelle Version: **0.4.0**. Neu sind das Ausrichten schiefer Bilder, Filter und Effekte, die
-Rasteransicht, das Mini-Fenster, Bewegungsmeldungen und die Galerie. Alle Änderungen stehen im [Änderungsprotokoll](CHANGELOG.md).
+Aktuelle Version: **0.5.0**. Neu sind die Erkennung von Menschen und Tieren, der automatische Zoom,
+Ruhezeiten und der Start beim Anmelden. Alle Änderungen stehen im [Änderungsprotokoll](CHANGELOG.md).
 
 ## Schritt für Schritt: So kommst du zum Kamerabild
 
@@ -84,6 +84,7 @@ Kameras.
 - **Mini-Fenster:** Taste **T** zeigt nur das Bild in einem kleinen Fenster im Vordergrund.
 - **Positionen:** Das **+** im Steuerfeld speichert die aktuelle Blickrichtung in der Kamera. Ein
   Rechtsklick auf eine Position benennt sie um, ersetzt oder löscht sie.
+- **Menschen und Tiere erkennen:** Taste **K**. Mit **Z** folgt der Zoom ihnen automatisch.
 - **Galerie:** Taste **B** zeigt deine Fotos und Aufnahmen.
 - **Foto:** Taste **P** oder Knopf „Foto“ in der Leiste.
 - **Aufnahme:** Taste **V** oder Knopf „Aufnahme“. Fotos und Videos landen in
@@ -155,11 +156,22 @@ eine da, lädt es die Datei herunter, prüft sie anhand der Prüfsumme (SHA-256,
   Aufnahmen enthalten immer das Original der Kamera.
 - **Rasteransicht** (neu in 0.4.0): mehrere Kameras gleichzeitig in SD, bis 3×3 je Seite.
 - **Mini-Fenster** (neu in 0.4.0), das im Vordergrund bleibt.
-- **Bewegungsmeldungen und Clips** (neu in 0.4.0, ab Werk aus): Meldet die Kamera Bewegung, kommt
-  eine Desktop-Benachrichtigung, auf Wunsch mit einem Clip samt Vorlauf. Einschalten je Kamera
-  unter **Einstellungen → Bewegung**. Die Erkennung muss in der Tapo-App an sein, und dieses
-  Programm muss laufen. Ist das Speicherlimit erreicht (Standard 10 GB), werden die **ältesten
-  Bewegungsclips gelöscht**; Fotos und eigene Aufnahmen bleiben.
+- **Erkennung von Menschen und Tieren** (neu in 0.5.0, ab Werk aus): Taste **K** schaltet sie für die
+  angezeigte Kamera ein. Die Bilder werden nur auf deinem Computer ausgewertet. Bei ruhigem Bild kostet das
+  kaum Rechenzeit, bei Bewegung auf einem schnellen Rechner bis zu einem halben Prozessorkern. Mensch,
+  Katze, Hund und Vogel werden beim Namen genannt, alles andere heißt „Tier“. Kleintiere wie Kaninchen,
+  Meerschweinchen und Igel zählen, sobald sie sich bewegen; dann kann auch ein anderer bewegter Gegenstand
+  als Tier gelten (abschaltbar mit **Auch Kleintiere**). Bewegt sich etwas Kleines oder Entferntes, sieht das
+  Programm dort vergrößert nach. Wie jede Bilderkennung irrt sie sich gelegentlich, vor allem bei
+  Dunkelheit; verlass dich nicht auf sie als Alarmanlage.
+- **Meldungen und Clips** (ab Werk aus): Desktop-Benachrichtigung, auf Wunsch mit Bild und mit einem Clip
+  samt Vorlauf. Einschalten je Kamera unter **Einstellungen → Erkennung**. Mit eingeschalteter Erkennung
+  zählen nur Menschen und Tiere (abschaltbar). Ohne sie zählt jede Bewegung, die die Kamera meldet; dafür
+  muss die Bewegungserkennung in der Tapo-App an sein. Dieses Programm muss laufen, am einfachsten mit
+  **Einstellungen → Allgemein → Beim Anmelden starten**. Eine Ruhezeit ohne Meldungen ist einstellbar. Ist
+  das Speicherlimit erreicht (Standard 10 GB), werden die **ältesten Bewegungsclips gelöscht**; Fotos und
+  eigene Aufnahmen bleiben.
+- **Automatischer Zoom** (neu in 0.5.0): Taste **Z**, das Bild folgt Menschen und Tieren.
 - **Galerie** (neu in 0.4.0) für Fotos, Aufnahmen und Clips. Löschen verschiebt in den Papierkorb.
 - **Positionen verwalten** (neu in 0.4.0): speichern, umbenennen, ersetzen und löschen. Beim
   Umbenennen fährt die Kamera kurz zu der Position und zurück.
@@ -205,6 +217,8 @@ eine da, lädt es die Datei herunter, prüft sie anhand der Prüfsumme (SHA-256,
 | + / − / 0 | hineinzoomen / herauszoomen / ganzes Bild |
 | Ziehen (gezoomt) | Bildausschnitt verschieben |
 | E | Bild anpassen: ausrichten, Filter, Effekte |
+| K | Menschen und Tiere erkennen ein / aus |
+| Z | automatischer Zoom auf Menschen und Tiere ein / aus |
 | G | Rasteransicht ein / aus |
 | T | Mini-Fenster ein / aus |
 | B | Galerie |
@@ -225,6 +239,7 @@ Bei geöffnetem Dialog wirken die meisten Tasten nicht, nur Esc, F1, F11 und Str
 --camera N         mit Kamera N starten (1 = erste)
 --grid             mit der Rasteransicht starten
 --fullscreen       im Vollbild starten
+--minimized        im Hintergrund starten
 --lang de|en       Sprache der Oberfläche (Standard: Deutsch)
 --no-update        beim Start nicht nach einer neuen Version suchen
 --install-desktop  Menüeintrag für den aktuellen Benutzer anlegen
@@ -258,7 +273,7 @@ Programm seine Einstellungen dort. Ein Beispiel findest du in
 ## Selbst bauen
 
 Die Release-Datei wird mit [Zig](https://ziglang.org) als C/C++-Cross-Compiler gegen
-glibc 2.31 gebaut. FFmpeg (nur RTSP, H.264/H.265, G.711, MJPEG und Matroska), SDL2 und
+glibc 2.31 gebaut. FFmpeg (nur RTSP, H.264/H.265, G.711, MJPEG und Matroska), ncnn, SDL2 und
 Dear ImGui sind statisch gelinkt. X11, OpenGL, PulseAudio/PipeWire und ALSA lädt SDL erst zur
 Laufzeit; sie sind auf jedem Desktop vorhanden.
 

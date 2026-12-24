@@ -1,5 +1,6 @@
 // Tapo Desktop Client – RTSP player
 #include "player.h"
+#include "detect.h"
 #include "i18n.h"
 
 extern "C" {
@@ -253,6 +254,11 @@ bool Player::show(AVFrame* f) {
         av_frame_unref(f);
         av_frame_move_ref(f, sw);
         av_frame_free(&sw);
+    }
+    if (DetectHub* hub = detect_) hub->submit(cam_.id, f);
+    if (hidden_) {
+        av_frame_unref(f);
+        return true;
     }
     Look l;
     {

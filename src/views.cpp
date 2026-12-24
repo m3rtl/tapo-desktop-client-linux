@@ -69,7 +69,25 @@ static void start(CamView& v) {
     // a camera allows few connections: the previous one has to be gone
     for (auto& d : A.dying_views)
         if (d->id == v.id) d->player->close();
-    v.player->open(*c, A.store.set, A.grid || A.store.set.start_sd);
+    v.player->open(*c, A.store.set, v.hidden || A.grid || A.store.set.start_sd);
+}
+
+// The stream goes on when a camera disappears from the screen or comes back; at most its
+// quality changes.
+static void set_hidden(CamView& v, bool on) {
+    v.hidden = on;
+    v.player->set_hidden(on);
+    if (on) {
+        v.player->set_recording(false, "", "");
+        v.drop_picture();
+    } else {
+        AVFrame* raw = nullptr;
+        AVFrame* old = v.player->fetch_frame(&raw);  // left over from before
+        av_frame_free(&old);
+        av_frame_free(&raw);
+    }
+    const bool sd = on || A.grid || A.store.set.start_sd;
+    if (v.player->opened() && v.player->quality_sd() != sd) v.player->set_quality(sd);
 }
 
 static int page_start() { return std::max(A.cur, 0) / kPerPage * kPerPage; }
@@ -81,6 +99,11 @@ void sync_views() {
         for (int i = 0; i < page_count(); i++) want.push_back(A.store.cams[(size_t)(page_start() + i)].id);
     else if (const Camera* c = cur_cam()) want.push_back(c->id);
 
+    // Cameras whose detection reports something keep a small stream while they are not displayed.
+    const size_t displayed = want.size();
+    for (auto& c : A.store.cams)
+        if (detects_hidden(c) && std::find(want.begin(), want.end(), c.id) == want.end()) want.push_back(c.id);
+
     for (size_t i = 0; i < A.views.size();) {
         if (std::find(want.begin(), want.end(), A.views[i]->id) == want.end()) {
             retire(std::move(A.views[i]));
@@ -89,11 +112,18 @@ void sync_views() {
             i++;
         }
     }
-    for (auto& id : want) {
-        if (view_of(id)) continue;
+    for (size_t i = 0; i < want.size(); i++) {
+        const std::string& id = want[i];
+        const bool hidden = i >= displayed;
+        if (CamView* v = view_of(id)) {
+            if (v->hidden != hidden) set_hidden(*v, hidden);
+            continue;
+        }
         auto v = std::make_unique<CamView>();
         v->id = id;
+        v->hidden = hidden;
         v->player = std::make_unique<Player>(A.ev_wake);
+        v->player->set_hidden(hidden);
         A.views.push_back(std::move(v));
     }
     static CamView* idle = [] {
@@ -105,12 +135,13 @@ void sync_views() {
     A.v = c ? view_of(c->id) : nullptr;
     if (!A.v) A.v = idle;
     for (auto& v : A.views) {
-        v->player->set_failover(!A.grid);
+        v->player->set_failover(!A.grid && !v->hidden);
         v->player->set_audio(v.get() == A.v);
         v->player->set_muted(A.muted);
         if (!v->player->opened()) start(*v);
         else if (A.grid && !v->player->quality_sd()) v->player->set_quality(true);
     }
+    sync_detect();
 }
 
 static std::string g_ptz_cam;  // camera the pan/tilt connection belongs to
@@ -131,7 +162,7 @@ static void sync_ptz(bool force) {
 void reset_zoom() {
     A.zoom = 1;
     A.zoom_cx = A.zoom_cy = 0.5f;
-    A.panning = false;
+    A.panning = A.follow_out = false;
 }
 
 void stop_ptz_motion() {
@@ -145,6 +176,7 @@ void open_camera(int idx) {
     stop_ptz_motion();
     if (idx != A.cur) {
         reset_zoom();
+        A.follow = false;
         A.line_tool = 0;
         A.compare = false;
         A.preset_dlg = App::PresetDlg::None;
@@ -205,7 +237,7 @@ void set_grid(bool on) {
     A.grid_return = false;
     A.show_image = false;
     A.line_tool = 0;
-    A.loupe_hold = false;
+    A.loupe_hold = A.follow = false;
     reset_zoom();
     if (A.cur < 0) A.cur = 0;
     sync_views();
@@ -301,6 +333,7 @@ static void upload(CamView& v, AVFrame* f) {
 bool fetch_pictures() {
     bool any = false;
     for (auto& v : A.views) {
+        if (v->hidden) continue;
         AVFrame* raw = nullptr;
         AVFrame* f = v->player->fetch_frame(&raw);
         if (!f) continue;
@@ -396,6 +429,7 @@ bool picture_at(float x, float y, float& u, float& v) {
 void zoom_to(float z, float x, float y) {
     if (!A.v->tex || A.grid) return;
     z = std::clamp(z, 1.0f, kZoomMax);
+    A.follow = A.follow_out = false;  // the user takes over
     if (z < 1.02f) z = 1;  // snap back to the whole picture
     const SDL_FRect r = video_rect();
     float u, v;
@@ -415,6 +449,7 @@ void zoom_to(float z, float x, float y) {
 void pan_by(float dx, float dy) {
     const SDL_FRect r = video_rect();
     if (r.w < 1 || r.h < 1) return;
+    A.follow = A.follow_out = false;
     A.zoom_cx -= dx / r.w / A.zoom;
     A.zoom_cy -= dy / r.h / A.zoom;
     clamp_zoom();
@@ -453,6 +488,23 @@ void draw_views() {
         const Camera& c = A.store.cams[(size_t)(page_start() + i)];
         if (const CamView* v = view_of(c.id)) draw(*v, c.look, fit(*v, c.look, grid_cell(i)), 1, 0.5f, 0.5f);
     }
+}
+
+bool view_map(const CamView& v, PicMap& m, SDL_FRect& r) {
+    if (!A.grid) {
+        if (&v != A.v) return false;
+        r = video_rect();
+        m = current_map();
+        return true;
+    }
+    for (int i = 0; i < page_count(); i++) {
+        const Camera& c = A.store.cams[(size_t)(page_start() + i)];
+        if (c.id != v.id) continue;
+        r = fit(v, c.look, grid_cell(i));
+        m = map_picture(c.look, v.tex_w, v.tex_h, r.x, r.y, r.w, r.h, 1, 0.5f, 0.5f);
+        return true;
+    }
+    return false;
 }
 
 // Names, states and the selection frame of the tiles.

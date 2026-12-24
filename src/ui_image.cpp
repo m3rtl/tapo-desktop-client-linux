@@ -17,6 +17,7 @@ void look_changed() {
     c->look.sanitize();
     A.look_dirty = true;
     A.v->player->set_look(shown_look());
+    sync_detect();  // the detection needs to know which way is up
     if (A.mini) mini_fit();
 }
 

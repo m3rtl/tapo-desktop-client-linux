@@ -25,6 +25,12 @@ public:
     // true if this watch already does what the settings ask for
     bool matches(const Camera& cam, const Settings& s) const;
 
+    // Off: motion reported by the camera starts no clips, only clip() does.
+    void set_clip_on_motion(bool on) { clip_on_motion_ = on; }
+    void clip(unsigned tags) {  // the detection sees something
+        if (clip_) clip_->motion(tags);
+    }
+
     bool take_event();  // motion since the last call
     bool active();      // motion within the last seconds, for the display
     bool recording() { return clip_ && clip_->recording(); }
@@ -43,7 +49,7 @@ private:
     Camera cam_;
     Settings set_;
     uint32_t wake_;
-    std::atomic<bool> quit_{false}, ev_done_{false}, rec_done_{true}, event_{false}, use_tap_{false};
+    std::atomic<bool> quit_{false}, ev_done_{false}, rec_done_{true}, event_{false}, use_tap_{false}, clip_on_motion_{true};
     std::atomic<int64_t> last_motion_{0}, last_io_{0}, io_timeout_{0};
     std::mutex mx_;
     MotionState state_ = MotionState::Connecting;

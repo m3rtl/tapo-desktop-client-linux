@@ -21,11 +21,13 @@ extern "C" {
 namespace {
 
 enum Kind { kPhoto, kVideo, kMotion };
+constexpr int kPeople = 3, kAnimals = 4;  // more filters
 
 struct Item {
     std::string path, prefix, stamp;  // stamp: 2026-01-31_12-00-00
     Kind kind;
     long long size = 0, mtime = 0;
+    unsigned tags = 0;  // what was recognised in a clip
 };
 
 constexpr int kThumbW = 320, kThumbH = 180;
@@ -65,7 +67,7 @@ struct Gallery {
     bool loading = false;
     std::map<std::string, Thumb> thumbs;
     std::string cam;  // filter: camera id, "=" + prefix for files of removed cameras, empty = all
-    int kind = -1;
+    int kind = -1;  // Kind, then kPeople and kAnimals
     std::string open;  // photo shown in full size
     SDL_Texture* photo = nullptr;
     int photo_w = 0, photo_h = 0;
@@ -192,6 +194,7 @@ Bitmap make_thumb(const Item& it, const std::string& cache) {
 void scan_dir(const std::string& dir, bool motion, std::vector<Item>& out) {
     DIR* d = opendir(dir.c_str());
     if (!d) return;
+    const std::map<std::string, unsigned> tags = motion ? read_clip_tags(dir) : std::map<std::string, unsigned>();
     while (struct dirent* e = readdir(d)) {
         Item it;
         std::string ext;
@@ -204,6 +207,7 @@ void scan_dir(const std::string& dir, bool motion, std::vector<Item>& out) {
         if (stat(it.path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) continue;
         it.size = st.st_size;
         it.mtime = st.st_mtime;
+        if (auto t = tags.find(e->d_name); t != tags.end()) it.tags = t->second;
         out.push_back(std::move(it));
     }
     closedir(d);
@@ -450,7 +454,9 @@ void tile(const Item& it, float w, float h, float label_h) {
     if (it.kind != kPhoto) {
         const ImVec2 c(p.x + px(18), q.y - px(18));
         dl->AddCircleFilled(c, px(12), rgba(ui::kOverlay), 24);
-        ui::draw_icon(dl, it.kind == kMotion ? ui::Icon::Motion : ui::Icon::Play, c, px(13), rgba(it.kind == kMotion ? ui::kWarn : ui::kText));
+        const bool person = it.tags & kPersonBit;
+        const ui::Icon ic = it.kind != kMotion ? ui::Icon::Play : person ? ui::Icon::Person : it.tags ? ui::Icon::Paw : ui::Icon::Motion;
+        ui::draw_icon(dl, ic, c, px(13), rgba(it.kind != kMotion ? ui::kText : person ? ui::kAccentHover : ui::kWarn));
     }
     if (hov) dl->AddRect(p, q, rgba(ui::kAccentHover), px(8), 0, px(2));
     ImFont* f = ui::font_body;
@@ -459,7 +465,7 @@ void tile(const Item& it, float w, float h, float label_h) {
     const std::string line = time_label(it.stamp) + "  " + camera_label(camera_of(it.prefix));
     dl->AddText(f, fs, ImVec2(p.x + px(2), q.y + px(4)), rgba(ui::kMuted), line.c_str());
     ImGui::PopClipRect();
-    if (hov) ui::tooltip((it.path.substr(it.path.rfind('/') + 1) + "\n" + size_label(it.size)).c_str());
+    if (hov) ui::tooltip((it.path.substr(it.path.rfind('/') + 1) + "\n" + size_label(it.size) + (it.tags ? "\n" + things_label(it.tags) : "")).c_str());
     ImGui::PopID();
     if (click) open_item(it);
 }
@@ -474,6 +480,12 @@ void step_photo(const std::vector<const Item*>& list, int d) {
             photos.push_back(i);
         }
     if (at >= 0 && at + d >= 0 && at + d < (int)photos.size()) show_photo(photos[(size_t)(at + d)]->path);
+}
+
+bool kind_matches(const Item& i) {
+    if (G.kind == kPeople) return i.tags & kPersonBit;
+    if (G.kind == kAnimals) return i.tags & kAnimalBits;
+    return G.kind < 0 || i.kind == G.kind;
 }
 
 int g_step = 0;  // requested with the arrow keys
@@ -529,7 +541,7 @@ void ui_gallery() {
     for (auto& i : G.items) {
         const std::string key = camera_of(i.prefix);
         if (std::find(cams.begin(), cams.end(), key) == cams.end()) cams.push_back(key);
-        if ((!G.cam.empty() && key != G.cam) || (G.kind >= 0 && i.kind != G.kind)) continue;
+        if ((!G.cam.empty() && key != G.cam) || !kind_matches(i)) continue;
         list.push_back(&i);
         total += i.size;
     }
@@ -596,8 +608,13 @@ void ui_gallery() {
     ImGui::SameLine();
     {
         int k = G.kind + 1;
-        const char* l[] = {tr("All"), tr("Photos"), tr("Recordings"), tr("Motion")};
-        ui::segmented("##kind", &k, l, 4, std::min(px(440), ImGui::GetContentRegionAvail().x));
+        const char* l[] = {tr("All"), tr("Photos"), tr("Recordings"), tr("Motion"), tr("People"), tr("Animals")};
+        if (ImGui::GetContentRegionAvail().x >= px(560)) {
+            ui::segmented("##kind", &k, l, 6, px(560));
+        } else {
+            ImGui::SetNextItemWidth(std::min(px(180), ImGui::GetContentRegionAvail().x));
+            ImGui::Combo("##kind", &k, l, 6);
+        }
         G.kind = k - 1;
     }
     char sum[96];

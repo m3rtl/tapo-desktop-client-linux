@@ -1,6 +1,7 @@
 // Tapo Desktop Client – state of the user interface, shared by its source files
 #pragma once
 #include "app.h"
+#include "detect.h"
 #include "desktop.h"
 #include "i18n.h"
 #include "motion.h"
@@ -39,12 +40,13 @@ struct CamView {
     AVFrame* conv = nullptr;
     std::string last_status;
     Uint32 rec_start = 0;
+    bool hidden = false;  // not on screen: only feeds the detection and the clips
 
     ~CamView();
     void drop_picture();
 };
 
-enum SettingsTab { kTabGeneral, kTabVideo, kTabControl, kTabMotion, kTabUpdates, kTabAbout, kTabCount };
+enum SettingsTab { kTabGeneral, kTabVideo, kTabControl, kTabDetect, kTabUpdates, kTabAbout, kTabCount };
 
 struct App {
     Store store;
@@ -83,7 +85,7 @@ struct App {
     int confirm_remove = -1;
     Settings set_edit;
     struct MotionEdit {
-        bool notify, record;
+        bool notify, record, detect, people, animals, small, only;
     };
     std::vector<MotionEdit> motion_edit;  // per camera while the settings are open
 
@@ -124,6 +126,12 @@ struct App {
     bool loupe = false;        // magnifier switched on (L / toolbar)
     bool loupe_hold = false;   // right mouse button held: magnifier while held
     float loupe_zoom = 3;      // magnification of the lens relative to the picture on screen
+
+    // people and animals
+    DetectHub detect;
+    bool follow = false;      // the zoom follows what was recognised
+    bool follow_out = false;  // switched off: still zooming out
+    bool autostart_edit = false;
 
     // motion
     std::vector<std::unique_ptr<MotionWatch>> watches, dying_watches;
@@ -185,6 +193,7 @@ bool picture_at(float x, float y, float& u, float& v);
 void zoom_to(float z, float x, float y);
 void pan_by(float dx, float dy);
 constexpr float kZoomMax = 8, kLoupeMin = 1.5f, kLoupeMax = 8;
+bool view_map(const CamView& v, PicMap& m, SDL_FRect& r);  // where a displayed camera is drawn
 AVFrame* snapshot_frame();           // picture to save, as the settings ask for it
 
 // ----------------------------------------------------------------- mini.cpp
@@ -209,6 +218,21 @@ void open_gallery();
 void ui_gallery();
 bool gallery_key(SDL_Keycode c);     // true = handled
 void gallery_shutdown();
+
+// ------------------------------------------------------------ ui_detect.cpp
+
+bool detects(const Camera& c);         // detection on and something to look for
+bool detects_hidden(const Camera& c);  // ... even while the camera is not displayed
+void sync_detect();                  // tells the detection about cameras and settings
+bool only_things(const Camera& c);     // plain motion does not count at the moment
+void toggle_detect();
+void toggle_follow();
+void follow_update(float dt);        // once per frame
+void ui_detect();                    // frames around people and animals
+std::string things_label(unsigned bits);
+void detect_start();
+void detect_poll();                  // messages and clips
+void detect_shutdown();
 
 // ------------------------------------------------------------- background.cpp
 

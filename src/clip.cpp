@@ -1,6 +1,7 @@
 // Tapo Desktop Client – MKV writer and the motion clip buffer with pre-roll
 #include "clip.h"
 #include "app.h"
+#include "detect.h"
 #include "i18n.h"
 
 extern "C" {
@@ -168,6 +169,60 @@ void enforce_clip_limit(const std::string& dir, double limit_gb) {
     }
 }
 
+// --------------------------------------------------------------- clip tags
+
+// A small text file next to the clips: "<file name>\t<person,cat,...>" per line.
+static const char* const kTagFile = "/.erkennung.tsv";
+static std::mutex g_tags_mx;
+
+static std::map<std::string, unsigned> read_tags(const std::string& dir) {
+    std::map<std::string, unsigned> r;
+    FILE* f = fopen((dir + kTagFile).c_str(), "r");
+    if (!f) return r;
+    char line[1024];
+    while (fgets(line, sizeof line, f)) {
+        const std::string s = line;
+        const size_t tab = s.find('\t');
+        if (tab == std::string::npos) continue;
+        const std::string keys = "," + s.substr(tab + 1, s.find_last_not_of("\r\n") - tab) + ",";
+        for (int t = 0; t < (int)Thing::Count; t++)
+            if (keys.find("," + std::string(thing_key((Thing)t)) + ",") != std::string::npos) r[s.substr(0, tab)] |= thing_bit((Thing)t);
+    }
+    fclose(f);
+    return r;
+}
+
+static void write_tags(FILE* f, const std::string& name, unsigned tags) {
+    std::string keys;
+    for (int t = 0; t < (int)Thing::Count; t++)
+        if (tags & thing_bit((Thing)t)) keys += (keys.empty() ? "" : ",") + std::string(thing_key((Thing)t));
+    fprintf(f, "%s\t%s\n", name.c_str(), keys.c_str());
+}
+
+std::map<std::string, unsigned> read_clip_tags(const std::string& dir) {
+    std::lock_guard<std::mutex> lk(g_tags_mx);
+    return read_tags(dir);
+}
+
+static void add_clip_tags(const std::string& dir, const std::string& name, unsigned tags) {
+    std::lock_guard<std::mutex> lk(g_tags_mx);
+    const std::string file = dir + kTagFile;
+    struct stat st;
+    if (stat(file.c_str(), &st) == 0 && st.st_size > 200000) {  // forget the clips that are gone
+        const std::string tmp = file + ".tmp";
+        if (FILE* f = fopen(tmp.c_str(), "w")) {
+            for (auto& t : read_tags(dir))
+                if (access((dir + "/" + t.first).c_str(), F_OK) == 0) write_tags(f, t.first, t.second);
+            const bool ok = !ferror(f);
+            if (fclose(f) != 0 || !ok || rename(tmp.c_str(), file.c_str()) != 0) unlink(tmp.c_str());
+        }
+    }
+    if (FILE* f = fopen(file.c_str(), "a")) {
+        write_tags(f, name, tags);
+        fclose(f);
+    }
+}
+
 // -------------------------------------------------------------- clip buffer
 
 static constexpr size_t kMaxBuffer = 96u << 20;          // bytes per camera
@@ -259,6 +314,8 @@ void ClipBuffer::finish() {
         std::lock_guard<std::mutex> lk(g_active_mx);
         g_active.erase(out_.file());
     }
+    if (tags_) add_clip_tags(dir_, out_.file().substr(out_.file().rfind('/') + 1), tags_);
+    tags_ = 0;
     enforce_clip_limit(dir_, limit_gb_);
 }
 
@@ -304,9 +361,12 @@ void ClipBuffer::packet(const void* owner, const AVPacket* pkt, int kind) {
     if (!started_ && now <= until_ && !buf_.empty()) start();
 }
 
-void ClipBuffer::motion() {
+void ClipBuffer::motion(unsigned tags) {
     std::lock_guard<std::mutex> lk(mx_);
-    until_ = av_gettime_relative() + post_us_;
+    const int64_t now = av_gettime_relative();
+    if (!started_ && now > until_) tags_ = 0;  // left over from a clip that could not be written
+    tags_ |= tags;
+    until_ = now + post_us_;
 }
 
 bool ClipBuffer::recording() {

@@ -233,6 +233,11 @@ bool Store::load() {
             else if (k == "former_name") c.file_names.push_back(v);
             else if (k == "motion_notify") c.motion_notify = truthy(v);
             else if (k == "motion_record") c.motion_record = truthy(v);
+            else if (k == "detect") c.detect = truthy(v);
+            else if (k == "detect_people") c.detect_people = truthy(v);
+            else if (k == "detect_animals") c.detect_animals = truthy(v);
+            else if (k == "detect_small") c.detect_small = truthy(v);
+            else if (k == "detect_only") c.detect_only = truthy(v);
             else load_look(c.look, k, v);
         } else if (sec == "settings") {
             if (k == "last_camera") set.last_camera = atoi(v.c_str());
@@ -259,7 +264,17 @@ bool Store::load() {
             else if (k == "clip_pre") set.clip_pre = atoi(v.c_str());
             else if (k == "clip_post") set.clip_post = atoi(v.c_str());
             else if (k == "clip_limit_gb") set.clip_limit_gb = atoi(v.c_str());
-            else if (k == "mini_window") sscanf(v.c_str(), "%d %d %d", &set.mini_x, &set.mini_y, &set.mini_w);
+            else if (k == "detect_boxes") set.detect_boxes = truthy(v);
+            else if (k == "detect_sensitivity") set.detect_level = v == "low" ? 0 : v == "high" ? 2 : 1;
+            else if (k == "notice_picture") set.notice_picture = truthy(v);
+            else if (k == "quiet") set.quiet = truthy(v);
+            else if (k == "quiet_hours") {
+                int a = -1, b = -1;
+                if (sscanf(v.c_str(), "%d-%d", &a, &b) == 2 && a >= 0 && a < 24 && b >= 0 && b < 24) {
+                    set.quiet_from = a;
+                    set.quiet_to = b;
+                }
+            } else if (k == "mini_window") sscanf(v.c_str(), "%d %d %d", &set.mini_x, &set.mini_y, &set.mini_w);
             else if (k == "media_dir") set.media_dir = (v.rfind("~/", 0) == 0) ? home_dir() + v.substr(1) : v;
         }
     }
@@ -332,6 +347,11 @@ bool Store::save() const {
     fprintf(f, "clip_pre = %d\n", set.clip_pre);
     fprintf(f, "clip_post = %d\n", set.clip_post);
     fprintf(f, "clip_limit_gb = %d\n", set.clip_limit_gb);
+    fprintf(f, "detect_boxes = %s\n", set.detect_boxes ? "on" : "off");
+    fprintf(f, "detect_sensitivity = %s\n", set.detect_level == 0 ? "low" : set.detect_level == 2 ? "high" : "normal");
+    fprintf(f, "notice_picture = %s\n", set.notice_picture ? "on" : "off");
+    fprintf(f, "quiet = %s\n", set.quiet ? "on" : "off");
+    fprintf(f, "quiet_hours = %d-%d\n", set.quiet_from, set.quiet_to);
     if (set.mini_w > 0) fprintf(f, "mini_window = %d %d %d\n", set.mini_x, set.mini_y, set.mini_w);
     fprintf(f, "media_dir = %s\n", quote_if_needed(set.media_dir).c_str());
     for (const auto& c : cams) {
@@ -345,6 +365,11 @@ bool Store::save() const {
         for (const auto& n : c.file_names) fprintf(f, "former_name = %s\n", quote_if_needed(n).c_str());
         if (c.motion_notify) fprintf(f, "motion_notify = on\n");
         if (c.motion_record) fprintf(f, "motion_record = on\n");
+        if (c.detect) fprintf(f, "detect = on\n");
+        if (!c.detect_people) fprintf(f, "detect_people = off\n");
+        if (!c.detect_animals) fprintf(f, "detect_animals = off\n");
+        if (!c.detect_small) fprintf(f, "detect_small = off\n");
+        if (!c.detect_only) fprintf(f, "detect_only = off\n");
         save_look(f, c.look);
         fprintf(f, "rtsp_port = %d\n", c.rtsp_port);
         fprintf(f, "onvif_port = %d\n", c.onvif_port);

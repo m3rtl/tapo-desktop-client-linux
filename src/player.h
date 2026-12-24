@@ -11,6 +11,7 @@
 #include <thread>
 
 struct AVFrame;
+class DetectHub;
 struct AVFormatContext;
 struct AVPacket;
 struct AVBufferRef;
@@ -56,6 +57,10 @@ public:
     // Allows switching between HD and SD after repeated errors.
     void set_failover(bool on) { failover_ = on; }
     void set_look(const Look& l);
+    // Hands every picture to the detection as well, before filters; nullptr = off.
+    void set_detect(DetectHub* hub) { detect_ = hub; }
+    // Without a display: the stream only serves the detection and the clips.
+    void set_hidden(bool on) { hidden_ = on; }
     // Copies the received packets for motion clips when the camera refuses a second connection.
     void set_tap(std::shared_ptr<ClipBuffer> t);
     bool live() const { return live_; }
@@ -87,7 +92,8 @@ private:
     std::thread th_;
     std::atomic<bool> quit_{false}, reconnect_req_{false}, sd_{false}, muted_{false}, live_{false};
     std::atomic<bool> timed_out_{false};
-    std::atomic<bool> done_{true}, audio_{true}, failover_{true};
+    std::atomic<bool> done_{true}, audio_{true}, failover_{true}, hidden_{false};
+    std::atomic<DetectHub*> detect_{nullptr};
     std::atomic<int64_t> last_io_{0}, io_timeout_{0};
 
     std::mutex mx_;

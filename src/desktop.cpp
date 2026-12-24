@@ -12,7 +12,11 @@
 #include <cstring>
 #include <ctime>
 #include <dlfcn.h>
+#include <cstddef>
 #include <fcntl.h>
+#include <poll.h>
+#include <sys/socket.h>
+#include <sys/un.h>
 #include <map>
 #include <sys/stat.h>
 #include <sys/wait.h>
@@ -82,6 +86,110 @@ bool trash_file(const std::string& path) {
         if (errno == EXDEV) return false;
     }
     return false;
+}
+
+// ------------------------------------------------------------- one instance
+
+bool OnlyOne::claim(const std::string& key, bool show) {
+    struct sockaddr_un a{};
+    a.sun_family = AF_UNIX;
+    unsigned long long h = 1469598103934665603ULL;
+    for (unsigned char c : key) h = (h ^ c) * 1099511628211ULL;
+    // abstract name: nothing is left behind in the file system
+    const int n = snprintf(a.sun_path + 1, sizeof a.sun_path - 1, "tapo-desktop-%u-%016llx", (unsigned)getuid(), h);
+    const socklen_t len = (socklen_t)(offsetof(struct sockaddr_un, sun_path) + 1 + (size_t)n);
+    const int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0) return true;
+    if (bind(fd, (struct sockaddr*)&a, len) == 0 && ::listen(fd, 4) == 0) {
+        fd_ = fd;
+        return true;
+    }
+    bool other = false;
+    struct ucred u{};
+    socklen_t ul = sizeof u;
+    // only a program of the same user counts, and only if it answers
+    if (connect(fd, (struct sockaddr*)&a, len) == 0 && getsockopt(fd, SOL_SOCKET, SO_PEERCRED, &u, &ul) == 0 && u.uid == getuid()) {
+        const char c = show ? 's' : '-';
+        char r = 0;
+        struct pollfd p{fd, POLLIN, 0};
+        other = send(fd, &c, 1, MSG_NOSIGNAL) == 1 && poll(&p, 1, 3000) == 1 && recv(fd, &r, 1, 0) == 1 && r == 'k';
+    }
+    ::close(fd);
+    return !other;
+}
+
+void OnlyOne::listen(unsigned wake) {
+    if (fd_ < 0 || th_.joinable()) return;
+    th_ = std::thread([this, wake] {
+        while (!quit_) {
+            struct pollfd p{fd_, POLLIN, 0};
+            if (poll(&p, 1, 500) != 1) continue;
+            const int c = accept4(fd_, nullptr, nullptr, SOCK_CLOEXEC);
+            if (c < 0) {
+                usleep(100000);
+                continue;
+            }
+            struct ucred u{};
+            socklen_t ul = sizeof u;
+            struct pollfd q{c, POLLIN, 0};
+            char b = 0;
+            if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &u, &ul) == 0 && u.uid == getuid() && poll(&q, 1, 1000) == 1 && recv(c, &b, 1, 0) == 1) {
+                if (b == 's') {
+                    show_ = true;
+                    SDL_Event e{};
+                    e.type = wake;
+                    SDL_PushEvent(&e);
+                }
+                (void)!send(c, "k", 1, MSG_NOSIGNAL);
+            }
+            ::close(c);
+        }
+    });
+}
+
+void OnlyOne::stop() {
+    quit_ = true;
+    if (fd_ >= 0) ::shutdown(fd_, SHUT_RDWR);  // wakes the thread
+    if (th_.joinable()) th_.join();
+    if (fd_ >= 0) ::close(fd_);
+    fd_ = -1;
+}
+
+// --------------------------------------------------------------- autostart
+
+std::string desktop_exec(const std::string& path) {
+    std::string o = "\"";
+    for (char c : path) {
+        // quoting of the argument and of the string value itself (Desktop Entry Specification)
+        if (c == '\\') o += "\\\\\\\\";
+        else if (c == '"' || c == '`' || c == '$') o += std::string("\\\\") + c;
+        else if (c == '%') o += "%%";
+        else o += c;
+    }
+    return o + "\"";
+}
+
+static std::string autostart_file() {
+    const char *xc = getenv("XDG_CONFIG_HOME"), *home = getenv("HOME");
+    if (xc && *xc) return std::string(xc) + "/autostart/tapo-desktop.desktop";
+    return home && *home ? std::string(home) + "/.config/autostart/tapo-desktop.desktop" : "";
+}
+
+bool autostart_enabled() {
+    const std::string f = autostart_file();
+    return !f.empty() && access(f.c_str(), F_OK) == 0;
+}
+
+bool set_autostart(bool on) {
+    const std::string f = autostart_file();
+    if (f.empty()) return false;
+    if (!on) return unlink(f.c_str()) == 0 || errno == ENOENT;
+    if (!mkdirs(f.substr(0, f.rfind('/')), 0700)) return false;
+    FILE* fp = fopen(f.c_str(), "w");
+    if (!fp) return false;
+    fprintf(fp, "[Desktop Entry]\nType=Application\nName=" APP_NAME "\nExec=%s --minimized\nIcon=camera-web\nTerminal=false\n",
+            desktop_exec(exe_path()).c_str());
+    return fclose(fp) == 0;
 }
 
 // -------------------------------------------------------------------- D-Bus
@@ -176,8 +284,10 @@ void Notifier::push(Job j) {
     cv_.notify_all();
 }
 
-void Notifier::send(const std::string& title, const std::string& body, const std::string& tag) { push({0, title, body, tag}); }
-void Notifier::show_in_folder(const std::string& path) { push({1, path, "", ""}); }
+void Notifier::send(const std::string& title, const std::string& body, const std::string& tag, const std::string& image) {
+    push({0, title, body, tag, image});
+}
+void Notifier::show_in_folder(const std::string& path) { push({1, path, "", "", ""}); }
 
 bool Notifier::take_click(std::string& tag) {
     std::lock_guard<std::mutex> lk(mx_);
@@ -294,6 +404,14 @@ void Notifier::run() {
                     str(&var, "tapo-desktop");
                     d.close(&dict, &var);
                     d.close(&sub, &dict);
+                    if (!j.image.empty()) {
+                        d.open(&sub, 'e', nullptr, &dict);
+                        str(&dict, "image-path");
+                        d.open(&dict, 'v', "s", &var);
+                        str(&var, "file://" + uri_encode(j.image));
+                        d.close(&dict, &var);
+                        d.close(&sub, &dict);
+                    }
                     d.close(&it, &sub);
                     int32_t timeout = -1;
                     d.append(&it, 'i', &timeout);

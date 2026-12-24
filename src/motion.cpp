@@ -92,7 +92,7 @@ void MotionWatch::events() {
                 fails = 0;
                 if (motion) {
                     last_motion_ = av_gettime_relative();
-                    if (clip_) clip_->motion();
+                    if (clip_ && clip_on_motion_) clip_->motion();
                     event_ = true;
                     wake();
                 }

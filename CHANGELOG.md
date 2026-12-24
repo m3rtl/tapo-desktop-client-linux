@@ -4,6 +4,28 @@
 
 ## Deutsch
 
+### 0.5.0
+
+**Neu**
+
+- Erkennung von Menschen und Tieren (Taste **K** oder Knopf in der Leiste), ab Werk aus. Sie läuft
+  vollständig auf deinem Computer, ohne Cloud und ohne Zusatzprogramm. Erkanntes bekommt einen Rahmen mit
+  Bezeichnung: Mensch, Katze, Hund, Vogel oder allgemein Tier.
+- Auch Kleintiere wie Kaninchen, Meerschweinchen und Igel, sobald sie sich bewegen, selbst im
+  Nachtsichtbild (je Kamera abschaltbar). Kleines und Entferntes wird vergrößert nachgeprüft.
+- Meldungen und Clips auf Wunsch nur noch bei Menschen und Tieren, mit Bild in der Meldung. Das geht
+  auch bei Kameras, die gerade nicht angezeigt werden, und bei Kameras ohne eigene Bewegungsmeldungen.
+- Automatischer Zoom (Taste **Z**): Das Bild folgt Menschen und Tieren. Die Kamera bewegt sich nicht.
+- Galerie: Filter „Menschen“ und „Tiere“ für Clips.
+- Ruhezeit ohne Meldungen, zum Beispiel nachts.
+- Beim Anmelden starten, minimiert im Hintergrund (auch als Option `--minimized`).
+- Ein zweiter Start holt das laufende Fenster nach vorn, statt ein zweites Programm zu öffnen.
+
+**Geändert**
+
+- Die Einstellungsseite „Bewegung“ heißt jetzt „Erkennung“.
+- Die Programmdatei ist mit dem eingebauten Erkennungsnetz etwa 15 MB groß (vorher 8 MB).
+
 ### 0.4.0
 
 **Neu**
@@ -83,6 +105,28 @@ Kamerasuche, mehrere Kameras, Fotos und Aufnahmen, Kameraton, Vollbild, portable
 Oberfläche auf Deutsch und Englisch. Ein einzelnes statisches Programm für Linux x86-64.
 
 ## English
+
+### 0.5.0
+
+**New**
+
+- Detection of people and animals (key **K** or the toolbar button), off by default. It runs entirely on
+  your computer, without a cloud or extra programs. Whatever is recognised gets a frame and a label:
+  person, cat, dog, bird or simply animal.
+- Small animals such as rabbits, guinea pigs and hedgehogs count as well once they move, even in the
+  night-vision picture (can be switched off per camera). Small and distant things get an enlarged second look.
+- Notifications and clips only for people and animals if you like, with a picture in the notification.
+  This also works for cameras that are not displayed and for cameras without motion events of their own.
+- Automatic zoom (key **Z**): the picture follows people and animals. The camera does not move.
+- Gallery: filters "People" and "Animals" for clips.
+- Quiet hours without notifications, for example at night.
+- Start at login, minimised in the background (also as the option `--minimized`).
+- A second start brings the running window to the front instead of opening a second program.
+
+**Changed**
+
+- The settings page "Motion" is now called "Detection".
+- With the built-in detection network the program file is about 15 MB (previously 8 MB).
 
 ### 0.4.0
 

@@ -31,6 +31,7 @@ extern "C" {
 
 App A;
 static Updater g_upd;
+static OnlyOne g_only;
 
 static int ms_since_start() {
     return (int)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - A.t0).count();
@@ -154,7 +155,9 @@ static void open_settings(int tab) {
     if (!A.show_settings) {
         A.set_edit = A.store.set;
         A.motion_edit.clear();
-        for (auto& c : A.store.cams) A.motion_edit.push_back({c.motion_notify, c.motion_record});
+        for (auto& c : A.store.cams)
+            A.motion_edit.push_back({c.motion_notify, c.motion_record, c.detect, c.detect_people, c.detect_animals, c.detect_small, c.detect_only});
+        A.autostart_edit = autostart_enabled();
     }
     A.settings_tab = tab;
     A.show_settings = true;
@@ -356,8 +359,8 @@ static void ui_toolbar(float alpha) {
 
     // Buttons in the order of their place; when the window is too narrow, the ones with the
     // highest number move into the "more" menu first.
-    enum Id { Mute, Snap, Rec, Ptz, Image, Loupe, Grid, Mini, Gallery, Info, Help, kCount };
-    static const int drop[kCount] = {0, 0, 0, 2, 1, 6, 3, 5, 4, 7, 8};
+    enum Id { Mute, Snap, Rec, Ptz, Image, Detect, Loupe, Grid, Mini, Gallery, Info, Help, kCount };
+    static const int drop[kCount] = {0, 0, 0, 3, 1, 2, 7, 4, 6, 5, 8, 9};
     const float width = io.DisplaySize.x - (A.show_image ? image_panel_width() : 0);
     const bool many = A.store.cams.size() > 1;
     bool inbar[kCount];
@@ -365,7 +368,7 @@ static void ui_toolbar(float alpha) {
     for (int i = 0; i < kCount; i++) shown += inbar[i] = i != Grid || many;
     const float fixed0 = px(42) * 2 + px(50) + px(13) * 2 + px(20) + px(24);
     bool more = false;
-    for (int level = 8; level > 0 && fixed0 + px(42) * (shown + (more ? 1 : 0)) + px(62) > width; level--)
+    for (int level = 9; level > 0 && fixed0 + px(42) * (shown + (more ? 1 : 0)) + px(62) > width; level--)
         for (int i = 0; i < kCount; i++)
             if (drop[i] == level && inbar[i]) {
                 inbar[i] = false;
@@ -455,6 +458,9 @@ static void ui_toolbar(float alpha) {
         {"##ptz", ui::Icon::Move, tr("Show pan/tilt control – or use the arrow keys / WASD (Shift = fast)"), tr("Pan and tilt"),
          A.show_ptz && !A.show_image, true, nullptr},
         {"##image", ui::Icon::Sliders, tr("Adjust picture: straighten, filters and effects (E)"), tr("Adjust picture"), A.show_image, true, nullptr},
+        {"##detect", ui::Icon::Target,
+         c && detects(*c) ? tr("Detection is on – click to turn off (K)") : tr("Detect people and animals in the picture (K)"),
+         tr("Detect people and animals"), c && detects(*c), true, nullptr},
         {"##loupe", ui::Icon::Magnifier,
          tr("Magnifier: enlarges the picture around the mouse pointer (L, or hold the right mouse button; "
             "mouse wheel = magnification)"),
@@ -518,6 +524,7 @@ static void ui_toolbar(float alpha) {
             }
             break;
         case Image: toggle_image(); break;
+        case Detect: toggle_detect(); break;
         case Loupe: A.loupe = !A.loupe; break;
         case Grid: set_grid(!A.grid); break;
         case Mini: set_mini(true); break;
@@ -578,14 +585,18 @@ static void ui_status_chips(float alpha) {
         x += w + px(8);
     }
 
-    if (MotionWatch* w = watch_of(c->id)) {
-        // a clip is being written, or the camera has just reported motion
-        const bool clip = w->recording(), motion = w->active();
-        if (clip || motion) {
-            const char* l = tr("Motion");
+    {
+        // a clip is being written, or something has just moved
+        MotionWatch* w = watch_of(c->id);
+        const unsigned what = A.detect.active(c->id);
+        const bool clip = w && w->recording(), motion = w && w->active();
+        if (clip || motion || what) {
+            const std::string label = what ? things_label(what) : trs("Motion");
+            const char* l = label.c_str();
             const float w0 = pad + px(22) + text_w(fb, l) + (clip ? px(18) : 0) + pad;
             dl->AddRectFilled(ImVec2(x, y), ImVec2(x + w0, y + h), rgba(ui::kOverlay), h * 0.5f);
-            ui::draw_icon(dl, ui::Icon::Motion, ImVec2(x + pad + px(7), y + h * 0.5f), px(17), rgba(ui::kWarn));
+            ui::draw_icon(dl, !what ? ui::Icon::Motion : what & kPersonBit ? ui::Icon::Person : ui::Icon::Paw,
+                          ImVec2(x + pad + px(7), y + h * 0.5f), px(17), rgba(what & kPersonBit ? ui::kAccentHover : ui::kWarn));
             dl->AddText(fb, fs, ImVec2(x + pad + px(22), y + (h - fs) * 0.5f), rgba(ui::kText), l);
             if (clip) dl->AddCircleFilled(ImVec2(x + w0 - pad - px(4), y + h * 0.5f), px(5), IM_COL32(240, 60, 60, 255), 16);
             x += w0 + px(8);
@@ -618,7 +629,10 @@ static void ui_status_chips(float alpha) {
         ImGui::End();
         ImGui::PopStyleColor();
         ImGui::PopStyleVar(4);
-        if (reset) reset_zoom();
+        if (reset) {
+            A.follow = false;
+            reset_zoom();
+        }
     }
 
     if (A.show_info) {
@@ -1466,6 +1480,8 @@ static void settings_general(Settings& s) {
     ImGui::BeginDisabled(!keyring_possible());
     row_toggle("##keyring", &s.use_keyring);
     ImGui::EndDisabled();
+    setting_row(tr("Start at login"), tr("Starts in the background, minimised. Messages and clips then work without opening the program."));
+    row_toggle("##autostart", &A.autostart_edit);
     settings_table_end();
 }
 
@@ -1517,8 +1533,8 @@ static void settings_control(Settings& s) {
     hint_box(tr("Save positions with + in the control pad and recall them with keys 1 to 8. Right-click a position to rename or delete it."));
 }
 
-static void settings_motion(Settings& s) {
-    ui::text_muted(tr("The camera itself detects motion; switch the detection on in the Tapo app. This program has to be running."));
+static void settings_detect(Settings& s) {
+    ui::text_muted(tr("This program has to be running for notifications and clips. Pictures are examined on this computer only."));
     if (A.store.cams.empty()) ui::text_muted(tr("No camera"));
     for (size_t i = 0; i < A.store.cams.size() && i < A.motion_edit.size(); i++) {
         const Camera& c = A.store.cams[i];
@@ -1527,21 +1543,43 @@ static void settings_motion(Settings& s) {
         ImGui::Dummy(ImVec2(0, px(2)));
         ui::heading(c.name.c_str());
         if (settings_table()) {
+            setting_row(tr("Detect people and animals"), tr("Looks for them in the camera picture. Needs some processor time."));
+            if (row_toggle("##detect", &m.detect) && m.detect && !m.people && !m.animals) m.people = m.animals = true;
+            if (m.detect) {
+                setting_row(tr("Looks for"), nullptr);
+                ImGui::Checkbox(tr("People"), &m.people);
+                ImGui::SameLine(0, px(18));
+                ImGui::Checkbox(tr("Animals"), &m.animals);
+                if (m.animals) {
+                    setting_row(tr("Small animals too"), tr("Rabbits, guinea pigs, hedgehogs and the like, once they move. Other moving things may be taken for an animal."));
+                    row_toggle("##small", &m.small);
+                }
+            }
             setting_row(tr("Notification"), nullptr);
             row_toggle("##notify", &m.notify);
             setting_row(tr("Record clip"), nullptr);
             row_toggle("##record", &m.record);
+            if (m.detect && (m.notify || m.record)) {
+                setting_row(tr("Only for people and animals"), tr("Off: any motion that the camera reports counts as well."));
+                row_toggle("##only", &m.only);
+            }
             settings_table_end();
         }
         if (MotionWatch* w = watch_of(c.id)) {
             std::string d;
-            switch (w->state(d)) {
-                case MotionState::Ready: status_line(ui::Icon::Check, ui::kOk, tr("Connected, waiting for motion")); break;
-                case MotionState::Unsupported:
-                    status_line(ui::Icon::Warning, ui::kWarn, tr("This camera does not report motion to other programs (no ONVIF events)."));
-                    break;
-                case MotionState::Connecting: ui::text_muted(tr("Connecting…")); break;
-                default: status_line(ui::Icon::Warning, ui::kWarn, (trs("No connection: ") + d).c_str()); break;
+            const bool only = only_things(c);
+            if (only) {
+                status_line(ui::Icon::Check, ui::kOk, tr("Detection is running"));
+            } else {
+                switch (w->state(d)) {
+                    case MotionState::Ready: status_line(ui::Icon::Check, ui::kOk, tr("Connected, waiting for motion")); break;
+                    case MotionState::Unsupported:
+                        status_line(ui::Icon::Warning, ui::kWarn, tr("This camera does not report motion to other programs (no ONVIF events)."));
+                        break;
+                    case MotionState::Connecting: ui::text_muted(tr("Connecting…")); break;
+                    default: status_line(ui::Icon::Warning, ui::kWarn, (trs("No connection: ") + d).c_str()); break;
+                }
+                if (!detects(c)) ui::text_muted(tr("Here the camera itself detects motion; switch that on in the Tapo app."));
             }
             const std::string p = w->clip_problem();
             if (!p.empty()) status_line(ui::Icon::Warning, ui::kWarn, p.c_str());
@@ -1551,12 +1589,30 @@ static void settings_motion(Settings& s) {
         }
         ImGui::PopID();
     }
+    if (A.detect.failed()) status_line(ui::Icon::Warning, ui::kWarn, tr("The detection could not be started."));
     if (A.notifier.failed()) status_line(ui::Icon::Warning, ui::kWarn, tr("The desktop does not accept notifications."));
     ImGui::Dummy(ImVec2(0, px(4)));
     ImGui::Separator();
     if (!settings_table()) return;
+    setting_row(tr("Frames in the picture"), tr("Marks people and animals. Photos and recordings stay without frames."));
+    row_toggle("##boxes", &s.detect_boxes);
+    setting_row(tr("Sensitivity"), tr("High also finds small and hidden things, but is wrong more often."));
+    {
+        const char* l[] = {tr("Low"), tr("Normal"), tr("High")};
+        ui::segmented("##level", &s.detect_level, l, 3);
+    }
+    setting_row(tr("Picture in notifications"), tr("Shows who or what was recognised."));
+    row_toggle("##picture", &s.notice_picture);
     setting_row(tr("Pause between notifications"), tr("At most one notification per camera in this time."));
     ImGui::SliderInt("##gap", &s.motion_gap, 5, 600, "%d s", ImGuiSliderFlags_AlwaysClamp | ImGuiSliderFlags_Logarithmic);
+    setting_row(tr("Quiet hours"), tr("No notifications in this time. Clips are still recorded."));
+    row_toggle("##quiet", &s.quiet);
+    if (s.quiet) {
+        setting_row(tr("From"), nullptr);
+        ImGui::SliderInt("##qfrom", &s.quiet_from, 0, 23, "%d:00", ImGuiSliderFlags_AlwaysClamp);
+        setting_row(tr("To"), nullptr);
+        ImGui::SliderInt("##qto", &s.quiet_to, 0, 23, "%d:00", ImGuiSliderFlags_AlwaysClamp);
+    }
     setting_row(tr("Clip starts before the motion"), nullptr);
     ImGui::SliderInt("##pre", &s.clip_pre, 0, 30, "%d s", ImGuiSliderFlags_AlwaysClamp);
     setting_row(tr("Clip ends after the motion"), nullptr);
@@ -1715,7 +1771,7 @@ static void settings_about() {
     ImGui::PopTextWrapPos();
     ImGui::Dummy(ImVec2(0, px(6)));
     ui::text_muted(tr("Not affiliated with TP-Link. Tapo is a trademark of TP-Link."));
-    ui::text_muted(tr("Built with FFmpeg, SDL and Dear ImGui – see THIRD_PARTY.md."));
+    ui::text_muted(tr("Built with FFmpeg, SDL, Dear ImGui, ncnn and NanoDet – see THIRD_PARTY.md."));
 }
 
 static void save_settings() {
@@ -1737,19 +1793,28 @@ static void save_settings() {
     s.use_keyring = o.use_keyring;  // changed below, step by step
     s.keyring_asked = o.keyring_asked;
     for (size_t i = 0; i < A.motion_edit.size() && i < A.store.cams.size(); i++) {
-        A.store.cams[i].motion_notify = A.motion_edit[i].notify;
-        A.store.cams[i].motion_record = A.motion_edit[i].record;
+        const App::MotionEdit& m = A.motion_edit[i];
+        Camera& c = A.store.cams[i];
+        c.motion_notify = m.notify;
+        c.motion_record = m.record;
+        c.detect = m.detect && (m.people || m.animals);
+        c.detect_people = m.people;
+        c.detect_animals = m.animals;
+        c.detect_small = m.small;
+        c.detect_only = m.only;
     }
     A.store.set = s;
     set_language(s.language);
     if (!A.store.save()) notify(tr("Could not save ") + A.store.path);
     A.show_settings = false;
+    if (A.autostart_edit != autostart_enabled() && !set_autostart(A.autostart_edit)) notify(tr("Could not change the start at login."));
     if (keyring_change) secrets_use(keyring);
     if (reopen) {
         std::vector<std::string> ids;
         for (auto& v : A.views) ids.push_back(v->id);
         for (auto& id : ids) reopen_camera(id);
     }
+    sync_views();
     sync_watches();
 }
 
@@ -1757,7 +1822,7 @@ static void ui_settings() {
     if (!A.show_settings || A.show_help) return;
     if (!begin_dialog("Settings", "settings", &A.show_settings, 800, 640)) return;
     Settings& s = A.set_edit;
-    static const char* const tabs[] = {"General", "Video & stream", "Control", "Motion", "Updates", "About"};
+    static const char* const tabs[] = {"General", "Video & stream", "Control", "Detection", "Updates", "About"};
     const float fh = footer_height();
     const bool narrow = ImGui::GetContentRegionAvail().x < px(520);
 
@@ -1789,7 +1854,7 @@ static void ui_settings() {
         case 0: settings_general(s); break;
         case 1: settings_video(s); break;
         case 2: settings_control(s); break;
-        case kTabMotion: settings_motion(s); break;
+        case kTabDetect: settings_detect(s); break;
         case kTabUpdates: settings_updates(s); break;
         default: settings_about(); break;
     }
@@ -1824,6 +1889,7 @@ static void ui_help() {
         {"F / F11 / double-click", "fullscreen"},
         {"R", "reconnect"},
         {"E", "adjust picture: straighten, filters, effects"},
+        {"K", "detect people and animals"},
         {"Display", nullptr},
         {"G", "grid: all cameras side by side (double-click = one camera)"},
         {"T", "mini window (drag to move, corners to resize)"},
@@ -1832,6 +1898,7 @@ static void ui_help() {
         {"Mouse wheel", "zoom in / out at the mouse pointer"},
         {"+ / - / 0", "zoom in / out / show the whole picture"},
         {"Drag (zoomed in)", "move the picture"},
+        {"Z", "automatic zoom: follows people and animals"},
         {"L / hold right mouse button", "magnifier at the mouse pointer (mouse wheel = magnification)"},
         {"Pan and tilt", nullptr},
         {"Arrow keys / WASD", "pan / tilt while held (Shift = fast)"},
@@ -2061,7 +2128,12 @@ static void handle_key(const SDL_KeyboardEvent& k) {
             if (cur_cam()) zoom_to(A.zoom / 1.25f, -1, -1);
             break;
         case SDLK_0:
-        case SDLK_KP_0: reset_zoom(); break;
+        case SDLK_KP_0:
+            A.follow = false;
+            reset_zoom();
+            break;
+        case SDLK_k: toggle_detect(); break;
+        case SDLK_z: toggle_follow(); break;
         case SDLK_l:
             if (cur_cam()) A.loupe = !A.loupe;
             break;
@@ -2136,9 +2208,9 @@ static int install_desktop_entry() {
     fprintf(fp,
             "[Desktop Entry]\nType=Application\nName=" APP_NAME
             "\nComment=Live view and pan/tilt control for Tapo cameras\nComment[de]=Livebild und Schwenksteuerung für Tapo-Kameras"
-            "\nExec=\"%s\"\nIcon=camera-web\n"
+            "\nExec=%s\nIcon=camera-web\n"
             "Terminal=false\nCategories=AudioVideo;Video;Network;\nStartupWMClass=tapo-desktop\n",
-            exe_path().c_str());
+            desktop_exec(exe_path()).c_str());
     fclose(fp);
     printf("%s%s\n", tr("Menu entry installed: "), f.c_str());
     return 0;
@@ -2153,6 +2225,7 @@ static void usage() {
         "  --camera N         start with camera number N (1 = first)\n"
         "  --fullscreen       start in fullscreen\n"
         "  --grid             start with all cameras side by side\n"
+        "  --minimized        start in the background\n"
         "  --lang de|en       user interface language (default: German)\n"
         "  --no-update        do not look for a new version at startup\n"
         "  --install-desktop  add a menu entry for the current user\n"
@@ -2182,7 +2255,7 @@ int main(int argc, char** argv) {
     A.t0 = std::chrono::steady_clock::now();
     A.argv = argv;
     std::string cfg_path, lang, unknown;
-    bool portable = false, fullscreen = false, verbose = false, help = false, install = false, no_update = false, start_grid = false;
+    bool portable = false, fullscreen = false, verbose = false, help = false, install = false, no_update = false, start_grid = false, minimized = false;
     int start_cam = -1;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
@@ -2194,6 +2267,7 @@ int main(int argc, char** argv) {
         else if (a == "--verbose" || a == "-v") verbose = true;
         else if (a == "--no-update") no_update = true;
         else if (a == "--grid") start_grid = true;
+        else if (a == "--minimized") minimized = true;
         else if (a == "--install-desktop") install = true;
         else if (a == "--help" || a == "-h") help = true;
         else if (a == "--version") {
@@ -2224,6 +2298,17 @@ int main(int argc, char** argv) {
     }
     if (install) return install_desktop_entry();
 
+    std::string key = A.store.path;
+    if (key[0] != '/')
+        if (char* d = getcwd(nullptr, 0)) {
+            key = std::string(d) + "/" + key;
+            free(d);
+        }
+    if (!g_only.claim(key, !minimized)) {
+        printf("%s\n", tr("The program is already running."));
+        return 0;
+    }
+
     av_log_set_level(verbose ? AV_LOG_INFO : AV_LOG_ERROR);
     avformat_network_init();
 
@@ -2252,6 +2337,8 @@ int main(int argc, char** argv) {
     // Connect to the camera now: the network handshake runs while the window, renderer and
     // fonts are being set up.
     A.notifier.start(A.ev_wake);
+    detect_start();
+    g_only.listen(A.ev_wake);
     sync_views();
     A.ptz = std::make_unique<Ptz>();
     A.muted = !A.store.set.audio;
@@ -2276,7 +2363,7 @@ int main(int argc, char** argv) {
     }
     const Camera* first = cur_cam();
     A.win = SDL_CreateWindow(first ? (first->name + " – " APP_NAME).c_str() : APP_NAME, SDL_WINDOWPOS_CENTERED,
-                             SDL_WINDOWPOS_CENTERED, win_w, win_h, SDL_WINDOW_RESIZABLE);
+                             SDL_WINDOWPOS_CENTERED, win_w, win_h, SDL_WINDOW_RESIZABLE | (minimized ? SDL_WINDOW_HIDDEN : 0));
     if (!A.win) {
         fprintf(stderr, "cannot create window: %s\n", SDL_GetError());
         return 1;
@@ -2303,7 +2390,19 @@ int main(int argc, char** argv) {
     ImGui_ImplSDL2_InitForSDLRenderer(A.win, A.ren);
     ImGui_ImplSDLRenderer2_Init(A.ren);
 
-    if (fullscreen) toggle_fullscreen();
+    // Window managers only minimise what is already on the screen, SDL_WINDOW_MINIMIZED has no
+    // effect on X11. So that nothing flashes up, the window is transparent until it is gone.
+    bool veiled = minimized;
+    if (minimized) {
+        SDL_SetHint(SDL_HINT_WINDOW_NO_ACTIVATION_WHEN_SHOWN, "1");
+        SDL_SetWindowOpacity(A.win, 0);
+        SDL_ShowWindow(A.win);
+        SDL_MinimizeWindow(A.win);
+        SDL_SetHint(SDL_HINT_WINDOW_NO_ACTIVATION_WHEN_SHOWN, "0");
+    } else if (fullscreen) {
+        toggle_fullscreen();
+    }
+    const Uint32 veiled_at = SDL_GetTicks();
     secrets_start();
     sync_watches();
     if (A.store.unreadable) notify(tr("Cannot read the configuration, changes will not be saved: ") + A.store.path);
@@ -2380,6 +2479,14 @@ int main(int argc, char** argv) {
         }
 
         background_poll();
+        if (veiled && ((SDL_GetWindowFlags(A.win) & SDL_WINDOW_MINIMIZED) || SDL_GetTicks() - veiled_at > 2000)) {
+            veiled = false;  // from now on it can be opened like any other
+            SDL_SetWindowOpacity(A.win, 1);
+        }
+        if (g_only.take_show()) {
+            SDL_RestoreWindow(A.win);
+            SDL_RaiseWindow(A.win);
+        }
         reap(false);
         const bool new_picture = fetch_pictures();
         if (new_picture && !A.first_picture) {
@@ -2403,7 +2510,7 @@ int main(int argc, char** argv) {
         const bool live = cur_cam() && A.v->player->live();
         for (auto& v : A.views) {
             const Camera* c = cam_by_id(v->id);
-            if (!c) continue;
+            if (!c || v->hidden) continue;
             // While a picture is shown the player only speaks up when something goes wrong
             // (e.g. a recording that cannot be written); pass that on as a toast.
             const std::string st = v->player->status();
@@ -2422,7 +2529,9 @@ int main(int argc, char** argv) {
             if (A.ctl_alpha != target) ui::redraw_in(0);
         }
         const float alpha = A.ctl_alpha;
+        follow_update(io.DeltaTime);
 
+        ui_detect();  // first: names and states lie on top
         if (dialog) ImGui::GetBackgroundDrawList()->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(0, 0, 0, 150));
         else if (A.grid) ui_grid(alpha);
         else if (A.mini) ui_mini(alpha);
@@ -2449,6 +2558,7 @@ int main(int argc, char** argv) {
         ptz_update();
         sleep_ms = ui::take_redraw();
 
+        if (SDL_GetWindowFlags(A.win) & SDL_WINDOW_MINIMIZED) continue;  // nobody is watching
         SDL_RenderSetScale(A.ren, io.DisplayFramebufferScale.x, io.DisplayFramebufferScale.y);
         SDL_SetRenderDrawColor(A.ren, 0, 0, 0, 255);
         SDL_RenderClear(A.ren);
@@ -2461,6 +2571,7 @@ int main(int argc, char** argv) {
         }
     }
 
+    g_only.stop();  // a new start from here on is on its own
     g_upd.shutdown();
     stop_ptz_motion();
     save_look_if_dirty();
@@ -2469,9 +2580,11 @@ int main(int argc, char** argv) {
     A.ptz->request_close();
     for (auto& v : A.views) v->player->request_close();
     background_shutdown();
+    // the players hand pictures to the detection, so they end first
     A.ptz->close();
     A.views.clear();
     reap(true);
+    detect_shutdown();
     gallery_shutdown();
     if (A.scan_th.joinable()) A.scan_th.join();
     if (A.test_th.joinable()) A.test_th.join();

@@ -229,8 +229,8 @@ const Table kGerman = {
     {"Keyboard shortcuts", "Tastenkürzel"},
     {"Project page", "Projektseite"},
     {"Configuration file", "Konfigurationsdatei"},
-    {"Built with FFmpeg, SDL and Dear ImGui – see THIRD_PARTY.md.",
-     "Gebaut mit FFmpeg, SDL und Dear ImGui – siehe THIRD_PARTY.md."},
+    {"Built with FFmpeg, SDL, Dear ImGui, ncnn and NanoDet – see THIRD_PARTY.md.",
+     "Gebaut mit FFmpeg, SDL, Dear ImGui, ncnn und NanoDet – siehe THIRD_PARTY.md."},
 
     // updates
     {"Check for updates at startup", "Beim Start nach Updates suchen"},
@@ -464,11 +464,62 @@ const Table kGerman = {
 
     // motion
     {"Motion detected at ", "Bewegung erkannt um "},
-    {"The camera itself detects motion; switch the detection on in the Tapo app. This program has to be running.",
-     "Die Bewegung erkennt die Kamera selbst. Schalte die Erkennung in der Tapo-App ein. Dieses Programm muss dabei laufen."},
     {"Notification", "Benachrichtigung"},
     {"Record clip", "Clip aufnehmen"},
     {"Connected, waiting for motion", "Verbunden, wartet auf Bewegung"},
+    {"Detection", "Erkennung"},
+    {"Person", "Mensch"},
+    {"Cat", "Katze"},
+    {"Dog", "Hund"},
+    {"Bird", "Vogel"},
+    {"Animal", "Tier"},
+    {"People", "Menschen"},
+    {"Animals", "Tiere"},
+    {" detected at ", " erkannt um "},
+    {"Detection off", "Erkennung aus"},
+    {"Detection on: people and animals get a frame", "Erkennung an: Menschen und Tiere bekommen einen Rahmen"},
+    {"Detection on – notifications and clips now only for people and animals",
+     "Erkennung an – Meldungen und Clips jetzt nur noch bei Menschen und Tieren"},
+    {"Detection is on – click to turn off (K)", "Erkennung ist an – Klick schaltet sie aus (K)"},
+    {"Detect people and animals in the picture (K)", "Menschen und Tiere im Bild erkennen (K)"},
+    {"Detect people and animals", "Menschen und Tiere erkennen"},
+    {"detect people and animals", "Menschen und Tiere erkennen"},
+    {"automatic zoom: follows people and animals", "Automatischer Zoom: folgt Menschen und Tieren"},
+    {"Automatic zoom on: the picture follows people and animals", "Automatischer Zoom an: Das Bild folgt Menschen und Tieren"},
+    {"Automatic zoom off", "Automatischer Zoom aus"},
+    {"This program has to be running for notifications and clips. Pictures are examined on this computer only.",
+     "Für Meldungen und Clips muss dieses Programm laufen. Die Bilder werden nur auf diesem Computer ausgewertet."},
+    {"Looks for them in the camera picture. Needs some processor time.", "Sucht sie im Kamerabild. Braucht etwas Rechenzeit."},
+    {"Looks for", "Sucht nach"},
+    {"Small animals too", "Auch Kleintiere"},
+    {"Rabbits, guinea pigs, hedgehogs and the like, once they move. Other moving things may be taken for an animal.",
+     "Kaninchen, Meerschweinchen, Igel und Ähnliches, sobald sie sich bewegen. Auch andere bewegte Dinge können dann als Tier gelten."},
+    {"Only for people and animals", "Nur bei Menschen und Tieren"},
+    {"Off: any motion that the camera reports counts as well.", "Aus: Auch jede Bewegung zählt, die die Kamera meldet."},
+    {"Detection is running", "Erkennung läuft"},
+    {"Here the camera itself detects motion; switch that on in the Tapo app.",
+     "Hier erkennt die Kamera selbst die Bewegung. Schalte das in der Tapo-App ein."},
+    {"The detection could not be started.", "Die Erkennung ließ sich nicht starten."},
+    {"Frames in the picture", "Rahmen im Bild"},
+    {"Marks people and animals. Photos and recordings stay without frames.",
+     "Markiert Menschen und Tiere. Fotos und Aufnahmen bleiben ohne Rahmen."},
+    {"Sensitivity", "Empfindlichkeit"},
+    {"High also finds small and hidden things, but is wrong more often.",
+     "Hoch findet auch Kleines und Verdecktes, irrt sich aber öfter."},
+    {"Low", "Niedrig"},
+    {"Normal", "Normal"},
+    {"High", "Hoch"},
+    {"Picture in notifications", "Bild in Meldungen"},
+    {"Shows who or what was recognised.", "Zeigt, wer oder was erkannt wurde."},
+    {"Quiet hours", "Ruhezeit"},
+    {"No notifications in this time. Clips are still recorded.", "In dieser Zeit keine Meldungen. Clips werden weiter aufgenommen."},
+    {"From", "Von"},
+    {"To", "Bis"},
+    {"Start at login", "Beim Anmelden starten"},
+    {"Starts in the background, minimised. Messages and clips then work without opening the program.",
+     "Startet minimiert im Hintergrund. Meldungen und Clips funktionieren dann, ohne dass du das Programm öffnest."},
+    {"The program is already running.", "Das Programm läuft bereits."},
+    {"Could not change the start at login.", "Der Start beim Anmelden ließ sich nicht ändern."},
     {"This camera does not report motion to other programs (no ONVIF events).",
      "Diese Kamera meldet anderen Programmen keine Bewegung (keine ONVIF-Ereignisse)."},
     {"No connection: ", "Keine Verbindung: "},
@@ -495,6 +546,7 @@ const Table kGerman = {
      "  --camera N         start with camera number N (1 = first)\n"
      "  --fullscreen       start in fullscreen\n"
      "  --grid             start with all cameras side by side\n"
+     "  --minimized        start in the background\n"
      "  --lang de|en       user interface language (default: German)\n"
      "  --no-update        do not look for a new version at startup\n"
      "  --install-desktop  add a menu entry for the current user\n"
@@ -508,6 +560,7 @@ const Table kGerman = {
      "  --camera N         mit Kamera Nummer N starten (1 = erste)\n"
      "  --fullscreen       im Vollbild starten\n"
      "  --grid             mit allen Kameras nebeneinander starten\n"
+     "  --minimized        im Hintergrund starten\n"
      "  --lang de|en       Sprache der Oberfläche (Standard: Deutsch)\n"
      "  --no-update        beim Start nicht nach einer neuen Version suchen\n"
      "  --install-desktop  Menüeintrag für den aktuellen Benutzer anlegen\n"

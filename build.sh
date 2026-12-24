@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Builds dist/tapo-desktop: one self-contained x86_64 Linux binary.
 #
-# FFmpeg (RTSP/H.264/H.265/G.711 only), SDL2 and Dear ImGui are linked statically.
+# FFmpeg (RTSP/H.264/H.265/G.711 only), SDL2, Dear ImGui and ncnn (with the NanoDet-Plus
+# network that recognises people and animals) are linked statically.
 # The binary is built with Zig against glibc 2.31, so it runs on Ubuntu 20.04+,
 # Zorin OS 16+, Linux Mint 20+, Debian 11+, Fedora 32+ etc. without installing anything.
 # At runtime SDL loads X11 / OpenGL / PulseAudio (PipeWire) / ALSA dynamically –
@@ -25,6 +26,8 @@ FFMPEG_VER=7.1
 SDL_VER=2.30.9
 IMGUI_VER=1.91.5
 NASM_VER=2.16.03
+NCNN_VER=20260526
+NANODET=nanodet-plus-m-1.5x_416_ncnn
 
 fetch() {  # url sha256 filename
     local url="$1" sha="$2" file="$DL/$3"
@@ -49,12 +52,24 @@ fetch "https://github.com/ocornut/imgui/archive/refs/tags/v$IMGUI_VER.tar.gz" \
       2aa2d169c569368439e5d5667e0796d09ca5cc6432965ce082e516937d7db254 imgui-$IMGUI_VER.tar.gz
 fetch "https://www.nasm.us/pub/nasm/releasebuilds/$NASM_VER/nasm-$NASM_VER.tar.xz" \
       1412a1c760bbd05db026b6c0d1657affd6631cd0a63cddb6f73cc6d4aa616148 nasm-$NASM_VER.tar.xz
+fetch "https://github.com/Tencent/ncnn/releases/download/$NCNN_VER/ncnn-$NCNN_VER-full-source.zip" \
+      754659d6fe65545cf2ef4483ffb84526fea631f8764c44b150f1601d0fb4004b ncnn-$NCNN_VER.zip
+fetch "https://github.com/RangiLyu/nanodet/releases/download/v1.0.0-alpha-1/$NANODET.zip" \
+      6bb45a1593b6f593952fa42d28ccc2f83347db04131a815901eedec4f58e8177 $NANODET.zip
 
 unpack zig-$ZIG_VER.tar.xz zig-linux-x86_64-$ZIG_VER
 unpack ffmpeg-$FFMPEG_VER.tar.xz ffmpeg-$FFMPEG_VER
 unpack SDL2-$SDL_VER.tar.gz SDL2-$SDL_VER
 unpack imgui-$IMGUI_VER.tar.gz imgui-$IMGUI_VER
 unpack nasm-$NASM_VER.tar.xz nasm-$NASM_VER
+unpack_zip() {  # archive dirname (these archives have no top folder)
+    [ -d "$SRC/$2" ] && return
+    rm -rf "$SRC/$2.part" && mkdir -p "$SRC/$2.part"
+    (cd "$SRC/$2.part" && cmake -E tar xf "$DL/$1")
+    mv "$SRC/$2.part" "$SRC/$2"
+}
+unpack_zip ncnn-$NCNN_VER.zip ncnn-$NCNN_VER
+unpack_zip $NANODET.zip $NANODET
 
 ZIG="$SRC/zig-linux-x86_64-$ZIG_VER/zig"
 export ZIG_GLOBAL_CACHE_DIR="$WORK/zig-cache" ZIG_LOCAL_CACHE_DIR="$WORK/zig-cache"
@@ -192,20 +207,50 @@ if [ ! -f "$PREFIX/lib/libavformat.a" ] || [ "$(cat "$PREFIX/.ffmpeg" 2>/dev/nul
     echo "$FF_STAMP" > "$PREFIX/.ffmpeg"
 fi
 
+# ---------------------------------------------------------------- ncnn (neural network)
+# Only the layers that the network and ncnn's x86 kernels need. The kernels for AVX and
+# AVX2 are chosen at run time; the baseline is SSE2.
+NCNN_STAMP=1  # raise after changing the options below
+if [ "$(cat "$PREFIX/.ncnn" 2>/dev/null)" != "$NCNN_VER-$NCNN_STAMP" ]; then
+    echo ">> building ncnn (minimal)"
+    rm -rf "$OBJ/ncnn"
+    KEEP=" input convolution convolutiondepthwise pooling binaryop concat crop interp permute reshape shufflechannel sigmoid slice
+ split packing padding flatten innerproduct cast clip relu quantize dequantize requantize "
+    KEEP="${KEEP//$'\n'/ }"
+    LAYERS=()
+    for l in $(sed -n 's/^ncnn_add_layer(\([A-Za-z0-9_]*\).*/\1/p' "$SRC/ncnn-$NCNN_VER/src/CMakeLists.txt" | tr '[:upper:]' '[:lower:]'); do
+        case "$KEEP" in *" $l "*) ;; *) LAYERS+=("-DWITH_LAYER_$l=OFF") ;; esac
+    done
+    cmake -S "$SRC/ncnn-$NCNN_VER" -B "$OBJ/ncnn" -DCMAKE_BUILD_TYPE=Release \
+        -DCMAKE_C_COMPILER=zcc -DCMAKE_CXX_COMPILER=zc++ -DCMAKE_AR="$TOOLS/bin/zar" -DCMAKE_RANLIB="$TOOLS/bin/zranlib" \
+        -DCMAKE_INSTALL_PREFIX="$PREFIX" -DCMAKE_INSTALL_LIBDIR=lib \
+        -DNCNN_VULKAN=OFF -DNCNN_OPENMP=OFF -DNCNN_SHARED_LIB=OFF -DNCNN_PYTHON=OFF \
+        -DNCNN_BUILD_TOOLS=OFF -DNCNN_BUILD_EXAMPLES=OFF -DNCNN_BUILD_BENCHMARK=OFF -DNCNN_BUILD_TESTS=OFF \
+        -DNCNN_INT8=OFF -DNCNN_BF16=OFF -DNCNN_PIXEL_ROTATE=OFF -DNCNN_PIXEL_AFFINE=OFF -DNCNN_PIXEL_DRAWING=OFF \
+        -DNCNN_DISABLE_RTTI=ON -DNCNN_DISABLE_EXCEPTION=ON -DNCNN_RUNTIME_CPU=ON \
+        -DNCNN_AVX512=OFF -DNCNN_AVXVNNI=OFF -DNCNN_AVXVNNIINT8=OFF -DNCNN_AVXNECONVERT=OFF \
+        "${LAYERS[@]}" > "$OBJ/ncnn-configure.log" 2>&1 || { tail -20 "$OBJ/ncnn-configure.log" >&2; exit 1; }
+    grep -q "SUPPORT_X86_AVX2 - Success" "$OBJ/ncnn-configure.log" || { echo "!! ncnn configure: no AVX2 kernels (see $OBJ/ncnn-configure.log)" >&2; exit 1; }
+    cmake --build "$OBJ/ncnn" -j"$JOBS" > "$OBJ/ncnn-build.log" 2>&1 || { tail -30 "$OBJ/ncnn-build.log" >&2; exit 1; }
+    cmake --install "$OBJ/ncnn" >/dev/null
+    echo "$NCNN_VER-$NCNN_STAMP" > "$PREFIX/.ncnn"
+fi
+
 # ------------------------------------------------------------------- tapo-desktop
 echo ">> building tapo-desktop"
 IMGUI="$SRC/imgui-$IMGUI_VER"
 cd "$ROOT"
 zc++ -std=c++17 -O2 -DNDEBUG -Wall -Wno-unused-function \
-    -I"$PREFIX/include" -I"$PREFIX/include/SDL2" -I"$IMGUI" -I"$IMGUI/backends" -idirafter "$HDR/usr/include" \
+    -I"$PREFIX/include" -I"$PREFIX/include/SDL2" -I"$PREFIX/include/ncnn" -I"$IMGUI" -I"$IMGUI/backends" -idirafter "$HDR/usr/include" \
     src/main.cpp src/player.cpp src/onvif.cpp src/config.cpp src/i18n.cpp src/updater.cpp src/ui_kit.cpp \
     src/picture.cpp src/clip.cpp src/motion.cpp src/keyring.cpp src/desktop.cpp \
-    src/views.cpp src/mini.cpp src/ui_image.cpp src/gallery.cpp src/background.cpp \
+    src/views.cpp src/mini.cpp src/ui_image.cpp src/gallery.cpp src/background.cpp src/detect.cpp src/ui_detect.cpp \
+    -DDETECT_PARAM="\"$SRC/$NANODET/$NANODET.param\"" -DDETECT_BIN="\"$SRC/$NANODET/$NANODET.bin\"" src/detect_model.S \
     "$IMGUI/imgui.cpp" "$IMGUI/imgui_draw.cpp" "$IMGUI/imgui_tables.cpp" "$IMGUI/imgui_widgets.cpp" \
     "$IMGUI/backends/imgui_impl_sdl2.cpp" "$IMGUI/backends/imgui_impl_sdlrenderer2.cpp" \
     "$IMGUI/misc/cpp/imgui_stdlib.cpp" \
     "$PREFIX/lib/libavformat.a" "$PREFIX/lib/libavcodec.a" "$PREFIX/lib/libswscale.a" \
-    "$PREFIX/lib/libavutil.a" "$VASHIM/libva_shim.a" "$PREFIX/lib/libSDL2.a" \
+    "$PREFIX/lib/libavutil.a" "$PREFIX/lib/libncnn.a" "$VASHIM/libva_shim.a" "$PREFIX/lib/libSDL2.a" \
     -lm -lpthread -ldl -lrt -s \
     -o dist/tapo-desktop
 

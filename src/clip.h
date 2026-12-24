@@ -2,6 +2,7 @@
 #pragma once
 #include <cstdint>
 #include <deque>
+#include <map>
 #include <mutex>
 #include <string>
 
@@ -49,7 +50,8 @@ public:
     void packet(const void* owner, const AVPacket* pkt, int kind);
     void end_stream(const void* owner);  // connection lost: finishes the clip and forgets the buffer
 
-    void motion();  // starts a clip or extends the running one
+    // Starts a clip or extends the running one. tags: what was recognised (thing_bit()).
+    void motion(unsigned tags = 0);
     bool recording();
     std::string problem();  // empty = fine
 
@@ -75,6 +77,7 @@ private:
     Rational tbv_, tba_;
     MkvWriter out_;
     int64_t until_ = 0, started_ = 0, retry_at_ = 0;
+    unsigned tags_ = 0;
     std::string problem_;
 };
 
@@ -83,5 +86,7 @@ extern const char* const kMotionDir;
 // Deletes the oldest motion clips until the folder is below the limit. Only touches finished
 // files that carry a clip name, never photos or manual recordings.
 void enforce_clip_limit(const std::string& dir, double limit_gb);
+// What was recognised in the clips of a folder: file name -> thing_bit()s.
+std::map<std::string, unsigned> read_clip_tags(const std::string& dir);
 // true if name is <prefix>_YYYY-MM-DD_HH-MM-SS<ext>
 bool split_media_name(const std::string& name, std::string& prefix, std::string& stamp, std::string& ext);

@@ -337,6 +337,25 @@ void draw_icon(ImDrawList* dl, Icon ic, ImVec2 c, float s, ImU32 col) {
             poly({P(-7.4f, 4.4f), P(-5.2f, 1.4f), P(-5.2f, -2.4f), P(-3.6f, -6), P(0, -7.6f), P(3.6f, -6), P(5.2f, -2.4f), P(5.2f, 1.4f), P(7.4f, 4.4f)}, true);
             dl->AddCircleFilled(P(0, 7.2f), 1.8f * u, col, 12);
             break;
+        case Icon::Person:
+            dl->AddCircleFilled(P(0, -4.4f), 3.4f * u, col, 20);
+            dl->PathArcTo(P(0, 7.6f), 6.4f * u, pi, 2 * pi, 20);
+            dl->PathFillConvex(col);
+            break;
+        case Icon::Paw:
+            dl->AddEllipseFilled(P(0, 3.4f), ImVec2(4.7f * u, 3.9f * u), col, 0, 20);
+            dl->AddEllipseFilled(P(-6.4f, -0.9f), ImVec2(1.7f * u, 2.3f * u), col, 0, 14);
+            dl->AddEllipseFilled(P(6.4f, -0.9f), ImVec2(1.7f * u, 2.3f * u), col, 0, 14);
+            dl->AddEllipseFilled(P(-2.5f, -4.6f), ImVec2(1.8f * u, 2.6f * u), col, 0, 14);
+            dl->AddEllipseFilled(P(2.5f, -4.6f), ImVec2(1.8f * u, 2.6f * u), col, 0, 14);
+            break;
+        case Icon::Target:  // a person within a frame
+            for (float x : {-1.0f, 1.0f})
+                for (float y : {-1.0f, 1.0f}) poly({P(x * 4.4f, y * 8.2f), P(x * 8.2f, y * 8.2f), P(x * 8.2f, y * 4.4f)});
+            dl->AddCircleFilled(P(0, -2.6f), 2.3f * u, col, 18);
+            dl->PathArcTo(P(0, 5.0f), 4.2f * u, pi, 2 * pi, 18);
+            dl->PathFillConvex(col);
+            break;
         case Icon::Back:
             line(-7, 0, 7.5f, 0, t);
             poly({P(-1.6f, -5.6f), P(-7.2f, 0), P(-1.6f, 5.6f)});

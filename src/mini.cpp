@@ -149,6 +149,8 @@ void ui_mini(float alpha) {
         dl->AddRectFilled(ImVec2(0, 0), io.DisplaySize, IM_COL32(0, 0, 0, 150));
         dl->AddText(f, fs, ImVec2((io.DisplaySize.x - ts.x) * 0.5f, (io.DisplaySize.y - ts.y) * 0.5f), rgba(ui::kText), st.c_str(), nullptr, wrap);
     }
+    if (const unsigned what = A.detect.active(c->id))
+        ui::draw_icon(dl, what & kPersonBit ? ui::Icon::Person : ui::Icon::Paw, ImVec2(px(32), px(14)), px(15), rgba(what & kPersonBit ? ui::kAccentHover : ui::kWarn));
     if (A.v->player->recording_wanted()) dl->AddCircleFilled(ImVec2(px(14), px(14)), px(5), IM_COL32(240, 60, 60, 255), 16);
     if (alpha > 0.01f) {  // the way back, visible while the mouse is over the window
         ImGui::SetNextWindowPos(ImVec2(io.DisplaySize.x - px(6), px(6)), ImGuiCond_Always, ImVec2(1, 0));
